@@ -40,6 +40,7 @@ export async function registrationForm(env, token) {
   // Everyone enters their own name, also when a link was passed on (the admin sees who the link was for).
   const nameField = `<label for="name">Dein Name</label><input id="name" name="name" required maxlength="60" autocomplete="name">`;
   return page(`${row.app_name} – Gerät registrieren`, `
+    <p><img class="appicon" src="/icons/${encodeURIComponent(row.app_id)}.png" alt="${escapeHtml(row.app_name)}" width="96" height="96"></p>
     <p>Damit ${escapeHtml(row.app_name)} auf diesem iPhone oder iPad installiert werden kann, meldet das Gerät einmal
     seine Gerätekennung (UDID). Danach prüft der Betreiber die Anfrage.</p>
     <form method="get" action="/i/${encodeURIComponent(token)}/profile">

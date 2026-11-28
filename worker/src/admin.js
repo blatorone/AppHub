@@ -132,6 +132,8 @@ export async function handleAdmin(request, env) {
         }
         return redirect("/admin/devices");
       }
+      case "/admin/device/link":
+        return deviceLink(url, env, Number(form.get("reg")));
       case "/admin/invite/person": {
         // For whom the link is (the admin's own label).
         const person = String(form.get("person") || "").trim().slice(0, 60);
@@ -184,6 +186,39 @@ async function login(request, env) {
   return redirect("/admin", {
     "Set-Cookie": `${COOKIE}=${value}; Path=/admin; Max-Age=${SESSION_MS / 1000}; HttpOnly; Secure; SameSite=Strict`,
   });
+}
+
+/**
+ * A new installation link for an approved device (e.g. when the person lost theirs): the approval
+ * moves to the new link, older duplicate entries of the same device for this app are removed, and
+ * links that have nothing left are deleted. No new registration, no new place at Apple.
+ */
+async function deviceLink(url, env, registrationId) {
+  const reg = await env.DB.prepare(
+    "SELECT r.id, r.udid, r.app_id, r.name, r.invite_id, a.name AS app_name FROM registrations r JOIN apps a ON a.id = r.app_id WHERE r.id = ? AND r.status = 'approved'"
+  ).bind(registrationId).first();
+  if (!reg) return redirect("/admin/devices");
+  const old = await env.DB.prepare("SELECT DISTINCT invite_id FROM registrations WHERE udid = ? AND app_id = ? AND invite_id IS NOT NULL")
+    .bind(reg.udid, reg.app_id).all();
+  const token = randomToken();
+  const now = Date.now();
+  const created = await env.DB.prepare(
+    "INSERT INTO invites (token_hash, token_enc, app_id, person, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id"
+  ).bind(await sha256(token), await encryptLink(env, token), reg.app_id, reg.name, now + 30 * 86_400_000, now).first();
+  await env.DB.batch([
+    env.DB.prepare("UPDATE registrations SET invite_id = ? WHERE id = ?").bind(created.id, reg.id),
+    env.DB.prepare("DELETE FROM registrations WHERE udid = ? AND app_id = ? AND id <> ?").bind(reg.udid, reg.app_id, reg.id),
+    ...old.results.map((o) => env.DB.prepare(
+      "DELETE FROM invites WHERE id = ? AND NOT EXISTS (SELECT 1 FROM registrations r WHERE r.invite_id = invites.id)"
+    ).bind(o.invite_id)),
+  ]);
+  const link = `${url.origin}/i/${token}`;
+  return page("Installationslink erstellt", `
+    <p>${escapeHtml(reg.app_name)}-Link für <b>${escapeHtml(reg.name)}</b>. Das Gerät ist schon freigegeben: Wer den Link in Safari
+    auf diesem Gerät öffnet, sieht direkt „${escapeHtml(reg.app_name)} installieren“. Unter „Einladungen“ kannst du ihn jederzeit wieder kopieren.</p>
+    <p class="link">${escapeHtml(link)}</p>
+    <p><button type="button" data-link="${escapeHtml(link)}" onclick="copyLink(this)">Kopieren</button>
+    <a class="button secondary" href="/admin/devices">Zurück</a></p>`);
 }
 
 async function createInvite(url, env, form) {
@@ -300,7 +335,7 @@ async function devicesPage(env) {
   const [apps, rows] = await Promise.all([
     env.DB.prepare("SELECT id, name FROM apps ORDER BY name DESC").all(),
     env.DB.prepare(
-      `SELECT d.rowid AS id, d.name, d.product, d.apple_registered, r.app_id, r.status, r.device_type, r.created_at
+      `SELECT d.rowid AS id, d.udid, d.name, d.product, d.apple_registered, r.id AS reg_id, r.app_id, r.status, r.device_type, r.created_at
        FROM registrations r JOIN devices d ON d.udid = r.udid
        WHERE r.id = (SELECT o.id FROM registrations o WHERE o.udid = r.udid AND o.app_id = r.app_id ORDER BY o.created_at DESC LIMIT 1)
        ORDER BY r.created_at DESC`
@@ -310,6 +345,8 @@ async function devicesPage(env) {
   const card = (d) => `<div class="card"><div class="row"><b>${escapeHtml(d.name || "ohne Namen")}</b>
       <span class="badge ${escapeHtml(d.status || "")}">${escapeHtml(statusLabel[d.status] || "–")}</span></div>
       <div>${deviceLabel(d.device_type, d.product)} · seit ${date(d.created_at)}${d.apple_registered ? " · bei Apple registriert" : " · noch nicht bei Apple"}</div>
+      <details><summary>UDID</summary><p class="link">${escapeHtml(d.udid)}</p></details>
+      ${d.status === "approved" ? `<form method="post" action="/admin/device/link" onsubmit="return confirm('Neuen Installationslink für dieses Gerät erstellen? Der bisherige Link funktioniert danach für dieses Gerät nicht mehr.')"><input type="hidden" name="reg" value="${d.reg_id}"><p><button type="submit" class="secondary">Installationslink erstellen</button></p></form>` : ""}
       <details><summary>Bearbeiten</summary>
         <form method="post" action="/admin/device"><input type="hidden" name="id" value="${d.id}">
           <label>Name</label><input name="name" required maxlength="60" value="${escapeHtml(d.name || "")}">

@@ -38,6 +38,7 @@ export function page(title, body, status = 200, headers = {}) {
   p.stats { display: flex; gap: 8px; flex-wrap: wrap; }
   .stat { background: #1c1c1c; border: 1px solid #2c2c2c; border-radius: 10px; padding: 6px 10px; font-size: .9rem; }
   .stat b { margin-left: 4px; }
+  img.appicon { border-radius: 22%; box-shadow: 0 6px 20px rgba(0,0,0,.5); display: block; }
 </style>
 <script>
   // Copy a link; where the browser refuses the clipboard, show it to select and copy by hand.

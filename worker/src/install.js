@@ -34,12 +34,16 @@ export async function approvedPage(request, env, token) {
     "SELECT id, version, build, expires_at FROM builds WHERE app_id = ? ORDER BY created_at DESC LIMIT 1"
   ).bind(invite.app_id).first();
   const url = new URL(request.url);
-  let action = `<p>Freigegeben. Die App wird gerade vorbereitet – bitte später noch einmal diesen Link öffnen.</p>`;
+  const icon = `<img class="appicon" src="/icons/${encodeURIComponent(invite.app_id)}.png" alt="${escapeHtml(invite.app_name)}" width="96" height="96">`;
+  let action = `<p>${icon}</p><p>Freigegeben. Die App wird gerade vorbereitet – bitte später noch einmal diesen Link öffnen.</p>`;
   if (build) {
     const expires = Date.now() + INSTALL_URL_MS;
     const path = `${invite.id}/${build.id}/${expires}`;
     const manifest = `${url.origin}/install/${path}/${await sign(env, path)}/manifest.plist`;
-    action = `<p><a class="button" href="itms-services://?action=download-manifest&amp;url=${encodeURIComponent(manifest)}">${escapeHtml(invite.app_name)} installieren</a></p>
+    const install = `itms-services://?action=download-manifest&amp;url=${encodeURIComponent(manifest)}`;
+    // The icon installs too, so it is clear which app this is.
+    action = `<p><a href="${install}">${icon}</a></p>
+      <p><a class="button" href="${install}">${escapeHtml(invite.app_name)} installieren</a></p>
       <p class="hint">Version ${escapeHtml(build.version)} (${escapeHtml(build.build)})${build.expires_at ? ` · läuft ab am ${new Date(build.expires_at).toLocaleDateString("de-DE")}` : ""}.
       Nach dem Tippen fragt iOS „Installieren?“. Die App erscheint dann auf dem Home-Bildschirm. Nur in Safari öffnen.
       Eine vorhandene Version wird ersetzt, die Daten bleiben erhalten.</p>`;

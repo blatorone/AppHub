@@ -4,6 +4,10 @@ main = "src/index.js"
 compatibility_date = "2025-11-01"
 workers_dev = true
 
+# App icons (and later other static files), served before the worker code.
+[assets]
+directory = "public"
+
 [observability]
 # No request logs: they could contain device identifiers (UDID) and tokens.
 enabled = false
