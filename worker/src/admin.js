@@ -110,7 +110,7 @@ export async function handleAdmin(request, env) {
         return createInvite(url, env, form);
       case "/admin/invite/state":
         await env.DB.prepare("UPDATE invites SET revoked = ? WHERE id = ?").bind(form.get("revoked") === "1" ? 1 : 0, Number(form.get("id"))).run();
-        return redirect("/admin#invites");
+        return redirect("/admin/invites");
       case "/admin/device": {
         // Name and device type of a device (rowid), also on its latest registration.
         const id = Number(form.get("id"));
@@ -143,14 +143,14 @@ export async function handleAdmin(request, env) {
         // For whom the link is (the admin's own label).
         const person = String(form.get("person") || "").trim().slice(0, 60);
         if (person) await env.DB.prepare("UPDATE invites SET person = ? WHERE id = ?").bind(person, Number(form.get("id"))).run();
-        return redirect("/admin#invites");
+        return redirect("/admin/invites");
       }
       case "/admin/invite/delete":
         // Unused links can be deleted; used ones are only blocked (the history stays).
         await env.DB.prepare(
           "DELETE FROM invites WHERE id = ? AND NOT EXISTS (SELECT 1 FROM registrations r WHERE r.invite_id = invites.id)"
         ).bind(Number(form.get("id"))).run();
-        return redirect("/admin#invites");
+        return redirect("/admin/invites");
       case "/admin/registration": {
         const status = form.get("status");
         if (status === "approved" || status === "rejected") {
@@ -165,6 +165,7 @@ export async function handleAdmin(request, env) {
   if (url.pathname === "/admin") return dashboard(url, env);
   if (url.pathname === "/admin/new") return newInvitePage(env);
   if (url.pathname === "/admin/requests") return requestsPage(env);
+  if (url.pathname === "/admin/invites") return invitesPage(url, env);
   return new Response("Nicht gefunden", { status: 404 });
 }
 
@@ -254,26 +255,16 @@ async function requestsPage(env) {
   return page("Anfragen", `${cards}<p><a class="button secondary" href="/admin">Zurück</a></p>`);
 }
 
-async function dashboard(url, env) {
+/** Sent invitations with copy, block, delete and rename. */
+async function invitesPage(url, env) {
   await cleanupInvites(env);
-  const [openCount, invites, devices] = await Promise.all([
-    env.DB.prepare("SELECT COUNT(*) AS n FROM registrations WHERE status = 'pending'").first(),
-    env.DB.prepare(
-      `SELECT i.id, i.person, i.note, i.token_enc, i.max_devices, i.expires_at, i.revoked, i.created_at, a.name AS app_name,
-              (SELECT COUNT(DISTINCT udid) FROM registrations r WHERE r.invite_id = i.id) AS used
-       FROM invites i JOIN apps a ON a.id = i.app_id ORDER BY i.created_at DESC LIMIT 100`
-    ).all(),
-    env.DB.prepare(
-      `SELECT d.rowid AS id, d.name, d.product, d.registered_at, d.apple_registered,
-              (SELECT device_type FROM registrations r WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS device_type,
-              (SELECT status FROM registrations r WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS status,
-              (SELECT a.name FROM registrations r JOIN apps a ON a.id = r.app_id WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS app_name
-       FROM devices d ORDER BY d.registered_at DESC`
-    ).all(),
-  ]);
-  const open = openCount?.n ?? 0;
+  const invites = await env.DB.prepare(
+    `SELECT i.id, i.person, i.note, i.token_enc, i.max_devices, i.expires_at, i.revoked, i.created_at, a.name AS app_name,
+            (SELECT COUNT(DISTINCT udid) FROM registrations r WHERE r.invite_id = i.id) AS used
+     FROM invites i JOIN apps a ON a.id = i.app_id ORDER BY i.created_at DESC LIMIT 100`
+  ).all();
   const links = new Map(await Promise.all(invites.results.map(async (i) => [i.id, await decryptLink(env, i.token_enc)])));
-  const invitesHtml = invites.results.length ? invites.results.map((i) => {
+  const cards = invites.results.length ? invites.results.map((i) => {
     const token = links.get(i.id);
     const copy = token ? `<button type="button" data-link="${url.origin}/i/${token}" onclick="copyLink(this)">Link kopieren</button>` : "";
     const expired = i.expires_at && i.expires_at < Date.now();
@@ -291,6 +282,26 @@ async function dashboard(url, env) {
       </details>
     </div>`;
   }).join("") : `<p class="hint">Noch keine Einladungen.</p>`;
+  return page("Einladungen", `${cards}<p><a class="button secondary" href="/admin">Zurück</a></p>`);
+}
+
+async function dashboard(url, env) {
+  await cleanupInvites(env);
+  const now = Date.now();
+  const [openCount, activeInvites, devices] = await Promise.all([
+    env.DB.prepare("SELECT COUNT(*) AS n FROM registrations WHERE status = 'pending'").first(),
+    // Links that can still be used: not blocked, not expired.
+    env.DB.prepare("SELECT COUNT(*) AS n FROM invites WHERE revoked = 0 AND (expires_at IS NULL OR expires_at > ?)").bind(now).first(),
+    env.DB.prepare(
+      `SELECT d.rowid AS id, d.name, d.product, d.registered_at, d.apple_registered,
+              (SELECT device_type FROM registrations r WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS device_type,
+              (SELECT status FROM registrations r WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS status,
+              (SELECT a.name FROM registrations r JOIN apps a ON a.id = r.app_id WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS app_name
+       FROM devices d ORDER BY d.registered_at DESC`
+    ).all(),
+  ]);
+  const open = openCount?.n ?? 0;
+  const active = activeInvites?.n ?? 0;
   const statusLabel = { pending: "offen", approved: "freigegeben", rejected: "abgelehnt" };
   const devicesHtml = devices.results.map((d) => `<div class="card"><div class="row"><b>${escapeHtml(d.name || "ohne Namen")}</b>
       <span class="badge ${escapeHtml(d.status || "")}">${escapeHtml(statusLabel[d.status] || "–")}</span></div>
@@ -307,8 +318,8 @@ async function dashboard(url, env) {
     || `<p class="hint">Noch keine Geräte.</p>`;
   return page("AppHub", `
     <p class="actions"><a class="button" href="/admin/new">Neuer Einladungslink</a>
-      <a class="button secondary counter" href="/admin/requests">Anfragen${open ? `<span class="count">${open}</span>` : ""}</a></p>
-    <h2 id="invites">Einladungen</h2>${invitesHtml}
+      <a class="button secondary counter" href="/admin/requests">Anfragen${open ? `<span class="count">${open}</span>` : ""}</a>
+      <a class="button secondary counter" href="/admin/invites">Einladungen${active ? `<span class="count">${active}</span>` : ""}</a></p>
     <h2 id="devices">Geräte</h2>${devicesHtml}
     <form method="post" action="/admin/logout"><p><button class="secondary" type="submit">Abmelden</button></p></form>`);
 }
