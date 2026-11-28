@@ -1,0 +1,157 @@
+// Device registration with a personal invitation link (/i/<token>).
+//
+// GET  /i/<token>          form: name and reason (required)
+// GET  /i/<token>/profile  the registration profile (Profile Service), carries name and reason
+// POST /udid/callback      iOS sends the signed device attributes (UDID, model, iOS version)
+// GET  /udid/done?c=…      confirmation page, opened by Safari after the callback
+//
+// The UDID is personal data: stored only in D1, never logged and never shown in full.
+
+import { escapeHtml, page, sha256, REASONS } from "./html.js";
+
+const PROFILE_TTL_MS = 60 * 60 * 1000;
+
+/** The invite behind a token, or a page explaining why it cannot be used. */
+async function invite(env, token) {
+  const row = token && await env.DB.prepare(
+    `SELECT i.id, i.app_id, i.max_devices, i.expires_at, i.revoked, a.name AS app_name
+     FROM invites i JOIN apps a ON a.id = i.app_id WHERE i.token_hash = ?`
+  ).bind(await sha256(token)).first();
+  if (!row || row.revoked || (row.expires_at && row.expires_at < Date.now())) {
+    return { error: page("Link ungültig", "<p>Dieser Einladungslink ist ungültig, gesperrt oder abgelaufen. Bitte frage nach einem neuen Link.</p>", 403) };
+  }
+  if (row.max_devices) {
+    const used = await env.DB.prepare("SELECT COUNT(DISTINCT udid) AS n FROM registrations WHERE invite_id = ?").bind(row.id).first();
+    if ((used?.n ?? 0) >= row.max_devices) {
+      return { error: page("Keine Geräte mehr frei", "<p>Mit diesem Link wurden schon alle erlaubten Geräte registriert. Bitte frage nach einem neuen Link.</p>", 403) };
+    }
+  }
+  return { invite: row };
+}
+
+export async function registrationForm(env, token) {
+  const { invite: row, error } = await invite(env, token);
+  if (error) return error;
+  const options = Object.entries(REASONS).map(([key, label]) => `<option value="${key}">${escapeHtml(label)}</option>`).join("");
+  return page(`${row.app_name} – Gerät registrieren`, `
+    <p>Damit ${escapeHtml(row.app_name)} auf diesem iPhone oder iPad installiert werden kann, meldet das Gerät einmal
+    seine Gerätekennung (UDID). Danach prüft der Betreiber die Anfrage.</p>
+    <form method="get" action="/i/${encodeURIComponent(token)}/profile">
+      <label for="name">Dein Name</label>
+      <input id="name" name="name" required maxlength="60" autocomplete="name">
+      <label for="reason">Grund</label>
+      <select id="reason" name="reason" required>${options}</select>
+      <label for="text">Bemerkung (optional)</label>
+      <input id="text" name="text" maxlength="200" placeholder="z. B. neues iPhone, altes Gerät verkauft">
+      <p class="hint">Danach: <b>„Erlauben“</b> → <b>Einstellungen</b> → oben <b>„Profil geladen“</b> → <b>„Installieren“</b>.
+      Das Profil bleibt nicht auf dem Gerät. Übermittelt werden nur Gerätekennung, Modell und iOS-Version.
+      Nur in Safari öffnen.</p>
+      <p><button type="submit">Weiter: Profil laden</button></p>
+    </form>`);
+}
+
+export async function profile(request, env, token) {
+  const { invite: row, error } = await invite(env, token);
+  if (error) return error;
+  const url = new URL(request.url);
+  const name = (url.searchParams.get("name") || "").trim().slice(0, 60);
+  const reason = url.searchParams.get("reason") || "";
+  const text = (url.searchParams.get("text") || "").trim().slice(0, 200) || null;
+  if (!name || !(reason in REASONS)) return registrationForm(env, token);
+
+  const challenge = crypto.randomUUID();
+  await env.DB.prepare("DELETE FROM udid_requests WHERE created_at < ?").bind(Date.now() - PROFILE_TTL_MS).run();
+  await env.DB.prepare(
+    "INSERT INTO udid_requests (challenge, created_at, invite_id, name, reason, reason_text) VALUES (?, ?, ?, ?, ?, ?)"
+  ).bind(challenge, Date.now(), row.id, name, reason, text).run();
+  const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <dict>
+    <key>URL</key>
+    <string>${escapeHtml(`${url.origin}/udid/callback`)}</string>
+    <key>DeviceAttributes</key>
+    <array>
+      <string>UDID</string>
+      <string>PRODUCT</string>
+      <string>VERSION</string>
+    </array>
+    <key>Challenge</key>
+    <string>${challenge}</string>
+  </dict>
+  <key>PayloadOrganization</key>
+  <string>AppHub</string>
+  <key>PayloadDisplayName</key>
+  <string>${escapeHtml(row.app_name)} – Geräteregistrierung</string>
+  <key>PayloadDescription</key>
+  <string>Meldet einmalig die Gerätekennung (UDID), damit die App für dieses Gerät freigegeben werden kann.</string>
+  <key>PayloadVersion</key>
+  <integer>1</integer>
+  <key>PayloadUUID</key>
+  <string>${crypto.randomUUID().toUpperCase()}</string>
+  <key>PayloadIdentifier</key>
+  <string>dev.apphub.udid</string>
+  <key>PayloadType</key>
+  <string>Profile Service</string>
+</dict>
+</plist>`;
+  return new Response(plist, {
+    headers: {
+      "Content-Type": "application/x-apple-aspen-config",
+      "Content-Disposition": 'attachment; filename="AppHub.mobileconfig"',
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+/** iOS posts a PKCS#7-signed plist; the plist itself is readable inside the signed data. */
+export async function callback(request, env) {
+  const url = new URL(request.url);
+  const body = new TextDecoder("latin1").decode(await request.arrayBuffer());
+  const start = body.indexOf("<?xml");
+  const end = body.indexOf("</plist>");
+  if (start < 0 || end < 0) return new Response("Ungültig", { status: 400 });
+  const plist = body.slice(start, end + 8);
+  const value = (key) => plist.match(new RegExp(`<key>${key}</key>\\s*<string>([^<]*)</string>`))?.[1];
+  const udid = value("UDID");
+  const challenge = value("CHALLENGE");
+  if (!udid || !/^[0-9A-Fa-f-]{24,40}$/.test(udid) || !challenge) return new Response("Ungültig", { status: 400 });
+  const pending = await env.DB.prepare(
+    `SELECT r.created_at, r.udid, r.invite_id, r.name, r.reason, r.reason_text, i.app_id
+     FROM udid_requests r JOIN invites i ON i.id = r.invite_id WHERE r.challenge = ?`
+  ).bind(challenge).first();
+  if (!pending || pending.udid || Date.now() - pending.created_at > PROFILE_TTL_MS) {
+    return new Response("Abgelaufen", { status: 410 });
+  }
+  const product = value("PRODUCT") ?? null;
+  const version = value("VERSION") ?? null;
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO devices (udid, product, version, name, registered_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(udid) DO UPDATE SET product = excluded.product, version = excluded.version, name = excluded.name`
+    ).bind(udid, product, version, pending.name, now),
+    env.DB.prepare(
+      `INSERT INTO registrations (invite_id, app_id, udid, name, reason, reason_text, product, version, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(pending.invite_id, pending.app_id, udid, pending.name, pending.reason, pending.reason_text, product, version, now),
+    env.DB.prepare("UPDATE udid_requests SET udid = ? WHERE challenge = ?").bind(udid, challenge),
+  ]);
+  // iOS opens the redirect target in Safari.
+  return new Response(null, { status: 301, headers: { Location: `${url.origin}/udid/done?c=${challenge}` } });
+}
+
+export async function done(env, challenge) {
+  const row = challenge && await env.DB.prepare(
+    `SELECT r.name, d.product, a.name AS app_name FROM udid_requests r
+     JOIN devices d ON d.udid = r.udid JOIN invites i ON i.id = r.invite_id JOIN apps a ON a.id = i.app_id
+     WHERE r.challenge = ?`
+  ).bind(challenge).first();
+  if (!row) return page("Nicht gefunden", "<p>Diese Registrierung ist nicht bekannt.</p>", 404);
+  return page("Anfrage gesendet", `
+    <p>Danke, ${escapeHtml(row.name)}! Dein Gerät${row.product ? ` (${escapeHtml(row.product)})` : ""} wurde für
+    ${escapeHtml(row.app_name)} gemeldet.</p>
+    <p>Der Betreiber prüft die Anfrage. Nach der Freigabe kannst du die App über deinen Link installieren.</p>`);
+}
