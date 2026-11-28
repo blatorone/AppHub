@@ -9,22 +9,15 @@ import { date, decryptLink, encryptLink, escapeHtml, page, randomToken, sha256, 
 const VALIDITY_DAYS = [1, 3, 7, 14, 30];
 
 /**
- * Expired links nobody used are deleted; the stored copy of a link is removed once it cannot be
- * used any more (blocked, expired, or its registrations are decided).
+ * Expired links nobody used are deleted. Used links stay (with their encrypted copy), so the admin
+ * can copy them again when someone lost theirs: the link is also the way to install and update.
+ * Blocked links hide the copy button; deleting removes the link completely.
  */
 async function cleanupInvites(env) {
-  const now = Date.now();
-  await env.DB.batch([
-    env.DB.prepare(
-      `DELETE FROM invites WHERE expires_at IS NOT NULL AND expires_at < ?
-       AND NOT EXISTS (SELECT 1 FROM registrations r WHERE r.invite_id = invites.id)`
-    ).bind(now),
-    env.DB.prepare(
-      `UPDATE invites SET token_enc = NULL WHERE token_enc IS NOT NULL AND (revoked = 1 OR (expires_at IS NOT NULL AND expires_at < ?)
-       OR (EXISTS (SELECT 1 FROM registrations r WHERE r.invite_id = invites.id)
-           AND NOT EXISTS (SELECT 1 FROM registrations r WHERE r.invite_id = invites.id AND r.status = 'pending')))`
-    ).bind(now),
-  ]);
+  await env.DB.prepare(
+    `DELETE FROM invites WHERE expires_at IS NOT NULL AND expires_at < ?
+     AND NOT EXISTS (SELECT 1 FROM registrations r WHERE r.invite_id = invites.id)`
+  ).bind(Date.now()).run();
 }
 import { DEVICE_TYPES } from "./register.js";
 
@@ -271,7 +264,7 @@ async function invitesPage(url, env) {
   const links = new Map(await Promise.all(invites.results.map(async (i) => [i.id, await decryptLink(env, i.token_enc)])));
   const cards = invites.results.length ? invites.results.map((i) => {
     const token = links.get(i.id);
-    const copy = token ? `<button type="button" data-link="${url.origin}/i/${token}" onclick="copyLink(this)">Link kopieren</button>` : "";
+    const copy = token && !i.revoked ? `<button type="button" data-link="${url.origin}/i/${token}" onclick="copyLink(this)">Link kopieren</button>` : "";
     const expired = i.expires_at && i.expires_at < Date.now();
     const state = i.revoked ? ["revoked", "gesperrt"] : expired ? ["revoked", "abgelaufen"] : ["approved", "aktiv"];
     return `<div class="card">
