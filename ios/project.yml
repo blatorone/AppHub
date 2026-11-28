@@ -1,0 +1,29 @@
+# XcodeGen description of the AppHub admin app (iPhone). The .xcodeproj is generated on the runner.
+name: AppHub
+options:
+  bundleIdPrefix: com.blatorone
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+targets:
+  AppHub:
+    type: application
+    platform: iOS
+    sources:
+      - AppHub
+    info:
+      path: AppHub/Info.plist
+      properties:
+        CFBundleDisplayName: AppHub
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.blatorone.apphub
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: NO

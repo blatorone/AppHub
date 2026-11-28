@@ -303,26 +303,20 @@ function stats(entries) {
 
 /** Registered devices with their state, edit and delete. */
 async function devicesPage(env) {
-  const [devices, counts] = await Promise.all([
+  // A device can be registered for several apps; its state is per app (latest request for that app).
+  const [apps, rows] = await Promise.all([
+    env.DB.prepare("SELECT id, name FROM apps ORDER BY name DESC").all(),
     env.DB.prepare(
-      `SELECT d.rowid AS id, d.name, d.product, d.registered_at, d.apple_registered,
-              (SELECT device_type FROM registrations r WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS device_type,
-              (SELECT status FROM registrations r WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS status,
-              (SELECT a.name FROM registrations r JOIN apps a ON a.id = r.app_id WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS app_name
-       FROM devices d ORDER BY d.registered_at DESC`
+      `SELECT d.rowid AS id, d.name, d.product, d.apple_registered, r.app_id, r.status, r.device_type, r.created_at
+       FROM registrations r JOIN devices d ON d.udid = r.udid
+       WHERE r.id = (SELECT o.id FROM registrations o WHERE o.udid = r.udid AND o.app_id = r.app_id ORDER BY o.created_at DESC LIMIT 1)
+       ORDER BY r.created_at DESC`
     ).all(),
-    env.DB.prepare(
-      `SELECT COUNT(*) AS total, SUM(apple_registered) AS apple,
-              SUM(CASE WHEN s = 'approved' THEN 1 ELSE 0 END) AS approved,
-              SUM(CASE WHEN s = 'pending' THEN 1 ELSE 0 END) AS pending,
-              SUM(CASE WHEN s = 'rejected' THEN 1 ELSE 0 END) AS rejected
-       FROM (SELECT d.apple_registered, (SELECT status FROM registrations r WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS s FROM devices d)`
-    ).first(),
   ]);
   const statusLabel = { pending: "wartet auf Freigabe", approved: "freigegeben", rejected: "abgelehnt" };
-  const cards = devices.results.map((d) => `<div class="card"><div class="row"><b>${escapeHtml(d.name || "ohne Namen")}</b>
+  const card = (d) => `<div class="card"><div class="row"><b>${escapeHtml(d.name || "ohne Namen")}</b>
       <span class="badge ${escapeHtml(d.status || "")}">${escapeHtml(statusLabel[d.status] || "–")}</span></div>
-      <div>${deviceLabel(d.device_type, d.product)} · ${escapeHtml(d.app_name || "–")} · registriert ${date(d.registered_at)}${d.apple_registered ? " · bei Apple registriert" : " · noch nicht bei Apple"}</div>
+      <div>${deviceLabel(d.device_type, d.product)} · seit ${date(d.created_at)}${d.apple_registered ? " · bei Apple registriert" : " · noch nicht bei Apple"}</div>
       <details><summary>Bearbeiten</summary>
         <form method="post" action="/admin/device"><input type="hidden" name="id" value="${d.id}">
           <label>Name</label><input name="name" required maxlength="60" value="${escapeHtml(d.name || "")}">
@@ -330,12 +324,25 @@ async function devicesPage(env) {
             `<option value="${key}"${(d.device_type || (d.product?.toLowerCase().startsWith("ipad") ? "ipad" : "iphone")) === key ? " selected" : ""}>${label}</option>`).join("")}</select>
           <p><button type="submit">Speichern</button></p>
         </form>
-        ${d.apple_registered ? "" : `<form method="post" action="/admin/device/delete" onsubmit="return confirm('Gerät und seine Anfragen ganz löschen?')"><input type="hidden" name="id" value="${d.id}"><p><button class="secondary" type="submit">Löschen</button></p></form>`}
-      </details></div>`).join("") || `<p class="hint">Noch keine Geräte.</p>`;
-  return page("Geräte", `${stats([
-    ["Registriert", counts?.total], ["Freigegeben", counts?.approved], ["Warten auf Freigabe", counts?.pending],
-    ["Abgelehnt", counts?.rejected], ["Bei Apple registriert", counts?.apple],
-  ])}${cards}<p><a class="button secondary" href="/admin">Zurück</a></p>`);
+        ${d.apple_registered ? "" : `<form method="post" action="/admin/device/delete" onsubmit="return confirm('Gerät und alle seine Anfragen ganz löschen?')"><input type="hidden" name="id" value="${d.id}"><p><button class="secondary" type="submit">Löschen</button></p></form>`}
+      </details></div>`;
+  const sections = apps.results.map((app) => {
+    const list = rows.results.filter((d) => d.app_id === app.id);
+    const count = (status) => list.filter((d) => d.status === status).length;
+    return `<h2>${escapeHtml(app.name)}</h2>${stats([
+      ["Registriert", list.length], ["Freigegeben", count("approved")], ["Warten auf Freigabe", count("pending")],
+      ["Abgelehnt", count("rejected")], ["Bei Apple registriert", list.filter((d) => d.apple_registered).length],
+    ])}${list.map(card).join("") || `<p class="hint">Noch keine Geräte für ${escapeHtml(app.name)}.</p>`}`;
+  }).join("");
+  // Apple quota: 100 devices per family and membership year, reported by the signing workflow.
+  const quota = await env.DB.prepare("SELECT family, used, updated_at FROM apple_quota").all();
+  const used = Object.fromEntries(quota.results.map((q) => [q.family, q.used]));
+  const updated = Math.max(0, ...quota.results.map((q) => q.updated_at));
+  const quotaHtml = `<h2>Apple-Kontingent</h2>${stats([
+    ["iPhone frei", 100 - (used.iphone ?? 0)], ["iPad frei", 100 - (used.ipad ?? 0)], ["Mac frei", 100 - (used.mac ?? 0)],
+  ])}<p class="hint">${updated ? `Stand ${date(updated)} (vom letzten Signier-Lauf). ` : "Noch kein Signier-Lauf – die Zahlen kommen mit dem ersten. "}
+  Je 100 pro Gerätefamilie und Mitgliedsjahr; ein entferntes Gerät gibt seinen Platz erst beim Wechsel des Mitgliedsjahres frei.</p>`;
+  return page("Geräte", `${quotaHtml}${sections}<p><a class="button secondary" href="/admin">Zurück</a></p>`);
 }
 
 async function dashboard(env) {

@@ -1,0 +1,45 @@
+name: iOS
+
+# Builds and signs the AppHub admin app (ad hoc) and publishes it to AppHub. Only on demand or for
+# ios-v* tags.
+on:
+  push:
+    tags: ['ios-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode project
+        run: |
+          brew install xcodegen fastlane
+          cd ios
+          xcodegen generate
+
+      - name: Sign and publish to AppHub
+        working-directory: ios
+        env:
+          APPHUB_APP: apphub
+          APPHUB_BUNDLE: com.blatorone.apphub
+          APPHUB_NAME: AppHub
+          APPHUB_PROJECT: AppHub.xcodeproj
+          APPHUB_SCHEME: AppHub
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          MATCH_GIT_TOKEN: ${{ secrets.MATCH_GIT_TOKEN }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          APPHUB_CI_TOKEN: ${{ secrets.APPHUB_CI_TOKEN }}
+        run: fastlane adhoc
