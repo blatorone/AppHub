@@ -60,3 +60,30 @@ export const REASONS = {
   again: "Erneute Registrierung",
   other: "Sonstiges",
 };
+
+/** AES-GCM key from the LINK_KEY secret, for links the admin may copy again. */
+async function linkKey(env) {
+  const raw = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(env.LINK_KEY || ""));
+  return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
+const toBase64 = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes)));
+const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+
+export async function encryptLink(env, token) {
+  if (!env.LINK_KEY) return null;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await linkKey(env), new TextEncoder().encode(token));
+  return `${toBase64(iv)}.${toBase64(data)}`;
+}
+
+export async function decryptLink(env, value) {
+  if (!env.LINK_KEY || !value) return null;
+  try {
+    const [iv, data] = value.split(".");
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: fromBase64(iv) }, await linkKey(env), fromBase64(data));
+    return new TextDecoder().decode(plain);
+  } catch {
+    return null;
+  }
+}

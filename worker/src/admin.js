@@ -4,7 +4,28 @@
 // SESSION_KEY (secret), 12 hours. POST requests must come from this origin (CSRF). Five wrong
 // passwords lock the client out for 15 minutes.
 
-import { date, escapeHtml, page, randomToken, sha256, REASONS } from "./html.js";
+import { date, decryptLink, encryptLink, escapeHtml, page, randomToken, sha256, REASONS } from "./html.js";
+
+const VALIDITY_DAYS = [1, 3, 7, 14, 30];
+
+/**
+ * Expired links nobody used are deleted; the stored copy of a link is removed once it cannot be
+ * used any more (blocked, expired, or its registrations are decided).
+ */
+async function cleanupInvites(env) {
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare(
+      `DELETE FROM invites WHERE expires_at IS NOT NULL AND expires_at < ?
+       AND NOT EXISTS (SELECT 1 FROM registrations r WHERE r.invite_id = invites.id)`
+    ).bind(now),
+    env.DB.prepare(
+      `UPDATE invites SET token_enc = NULL WHERE token_enc IS NOT NULL AND (revoked = 1 OR (expires_at IS NOT NULL AND expires_at < ?)
+       OR (EXISTS (SELECT 1 FROM registrations r WHERE r.invite_id = invites.id)
+           AND NOT EXISTS (SELECT 1 FROM registrations r WHERE r.invite_id = invites.id AND r.status = 'pending')))`
+    ).bind(now),
+  ]);
+}
 import { DEVICE_TYPES } from "./register.js";
 
 /** Names compared without case and spaces (a link passed on shows a different name). */
@@ -135,7 +156,7 @@ export async function handleAdmin(request, env) {
     }
     return new Response("Nicht gefunden", { status: 404 });
   }
-  if (url.pathname === "/admin") return dashboard(env);
+  if (url.pathname === "/admin") return dashboard(url, env);
   return new Response("Nicht gefunden", { status: 404 });
 }
 
@@ -169,9 +190,11 @@ async function createInvite(url, env, form) {
   // For whom the link is (required); the person still enters their own name when registering.
   const person = String(form.get("person") || "").trim().slice(0, 60);
   if (!person) return redirect("/admin");
+  const days = VALIDITY_DAYS.includes(Number(form.get("days"))) ? Number(form.get("days")) : 7;
   const token = randomToken();
-  await env.DB.prepare("INSERT INTO invites (token_hash, app_id, person, created_at) VALUES (?, ?, ?, ?)")
-    .bind(await sha256(token), app, person, Date.now()).run();
+  await env.DB.prepare(
+    "INSERT INTO invites (token_hash, token_enc, app_id, person, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+  ).bind(await sha256(token), await encryptLink(env, token), app, person, Date.now() + days * 86_400_000, Date.now()).run();
   const link = `${url.origin}/i/${token}`;
   return page("Einladungslink erstellt", `
     <p>${escapeHtml(exists.name)}-Link für <b>${escapeHtml(person)}</b>. Wer ihn öffnet, trägt trotzdem den eigenen Namen ein;
@@ -184,7 +207,8 @@ async function createInvite(url, env, form) {
     wählt iPhone oder iPad und registriert das Gerät. Die Anfrage erscheint dann hier unter „Offene Anfragen“.</p>`);
 }
 
-async function dashboard(env) {
+async function dashboard(url, env) {
+  await cleanupInvites(env);
   const [apps, pending, invites, devices] = await Promise.all([
     env.DB.prepare("SELECT id, name FROM apps ORDER BY name").all(),
     env.DB.prepare(
@@ -194,7 +218,7 @@ async function dashboard(env) {
        WHERE r.status = 'pending' ORDER BY r.created_at`
     ).all(),
     env.DB.prepare(
-      `SELECT i.id, i.person, i.note, i.max_devices, i.expires_at, i.revoked, i.created_at, a.name AS app_name,
+      `SELECT i.id, i.person, i.note, i.token_enc, i.max_devices, i.expires_at, i.revoked, i.created_at, a.name AS app_name,
               (SELECT COUNT(DISTINCT udid) FROM registrations r WHERE r.invite_id = i.id) AS used
        FROM invites i JOIN apps a ON a.id = i.app_id ORDER BY i.created_at DESC LIMIT 100`
     ).all(),
@@ -210,6 +234,7 @@ async function dashboard(env) {
   const inviteButtons = apps.results.map((a) =>
     `<form method="post" action="/admin/invite"><input type="hidden" name="app" value="${escapeHtml(a.id)}">
       <label>Für wen ist der ${escapeHtml(a.name)}-Link?</label><input name="person" required maxlength="60" placeholder="Name">
+      <label>Gültig</label><select name="days">${VALIDITY_DAYS.map((d) => `<option value="${d}"${d === 7 ? " selected" : ""}>${d === 1 ? "1 Tag" : `${d} Tage`}</option>`).join("")}</select>
       <p><button type="submit">Link für ${escapeHtml(a.name)} erstellen</button></p></form>`).join("");
   const decision = (id, status, label, cls = "") =>
     `<form class="inline" method="post" action="/admin/registration"><input type="hidden" name="id" value="${id}"><input type="hidden" name="status" value="${status}"><button class="${cls}" type="submit">${label}</button></form>`;
@@ -223,13 +248,16 @@ async function dashboard(env) {
       <p>${decision(r.id, "approved", "Freigeben")} ${decision(r.id, "rejected", "Ablehnen", "secondary")}</p>
       <p class="hint">Nach der Freigabe wird die App für dieses Gerät signiert (kommt mit dem nächsten Ausbau).</p>
     </div>`).join("") : `<p class="hint">Keine offenen Anfragen.</p>`;
+  const links = new Map(await Promise.all(invites.results.map(async (i) => [i.id, await decryptLink(env, i.token_enc)])));
   const invitesHtml = invites.results.length ? invites.results.map((i) => {
+    const token = links.get(i.id);
+    const copy = token ? `<button type="button" onclick="navigator.clipboard.writeText('${url.origin}/i/${token}').then(()=>this.textContent='Kopiert')">Link kopieren</button>` : "";
     const expired = i.expires_at && i.expires_at < Date.now();
     const state = i.revoked ? ["revoked", "gesperrt"] : expired ? ["revoked", "abgelaufen"] : ["approved", "aktiv"];
     return `<div class="card">
       <div class="row"><b>Für: ${escapeHtml(i.person || i.note || "–")}</b><span class="badge ${state[0]}">${state[1]}</span></div>
       <div>${escapeHtml(i.app_name)} · Geräte: ${i.used}${i.max_devices ? ` von ${i.max_devices}` : ""} · erstellt ${date(i.created_at)}${i.expires_at ? ` · gültig bis ${date(i.expires_at)}` : ""}</div>
-      <p><form class="inline" method="post" action="/admin/invite/state"><input type="hidden" name="id" value="${i.id}"><input type="hidden" name="revoked" value="${i.revoked ? 0 : 1}">
+      <p>${copy} <form class="inline" method="post" action="/admin/invite/state"><input type="hidden" name="id" value="${i.id}"><input type="hidden" name="revoked" value="${i.revoked ? 0 : 1}">
       <button class="secondary" type="submit">${i.revoked ? "Wieder freigeben" : "Sperren"}</button></form>
       ${i.used ? "" : `<form class="inline" method="post" action="/admin/invite/delete" onsubmit="return confirm('Link löschen?')"><input type="hidden" name="id" value="${i.id}"><button class="secondary" type="submit">Löschen</button></form>`}</p>
     </div>`;
