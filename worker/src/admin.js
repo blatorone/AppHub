@@ -207,7 +207,7 @@ async function createInvite(url, env, form) {
     weicht er ab, siehst du das bei der Anfrage. Der Link wird <b>nur jetzt</b> angezeigt –
     kopieren und verschicken. Gespeichert wird nur eine Prüfsumme; geht er verloren, einfach einen neuen erstellen.</p>
     <p class="link" id="link">${escapeHtml(link)}</p>
-    <p><button type="button" onclick="navigator.clipboard.writeText(document.getElementById('link').textContent).then(()=>this.textContent='Kopiert')">Kopieren</button>
+    <p><button type="button" data-link="${escapeHtml(link)}" onclick="copyLink(this)">Kopieren</button>
     <a class="button secondary" href="/admin">Zurück</a></p>
     <p class="hint">Der Empfänger öffnet den Link in Safari auf dem iPhone oder iPad, gibt Namen und Grund an und
     wählt iPhone oder iPad und registriert das Gerät. Die Anfrage erscheint dann hier unter „Offene Anfragen“.</p>`);
@@ -257,7 +257,7 @@ async function dashboard(url, env) {
   const links = new Map(await Promise.all(invites.results.map(async (i) => [i.id, await decryptLink(env, i.token_enc)])));
   const invitesHtml = invites.results.length ? invites.results.map((i) => {
     const token = links.get(i.id);
-    const copy = token ? `<button type="button" onclick="navigator.clipboard.writeText('${url.origin}/i/${token}').then(()=>this.textContent='Kopiert')">Link kopieren</button>` : "";
+    const copy = token ? `<button type="button" data-link="${url.origin}/i/${token}" onclick="copyLink(this)">Link kopieren</button>` : "";
     const expired = i.expires_at && i.expires_at < Date.now();
     const state = i.revoked ? ["revoked", "gesperrt"] : expired ? ["revoked", "abgelaufen"] : ["approved", "aktiv"];
     return `<div class="card">
