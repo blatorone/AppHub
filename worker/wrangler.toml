@@ -1,0 +1,21 @@
+# AppHub: private app distribution (device registration, approvals, ad-hoc installs).
+name = "apphub"
+main = "src/index.js"
+compatibility_date = "2025-11-01"
+workers_dev = true
+
+[observability]
+# No request logs: they could contain device identifiers (UDID) and tokens.
+enabled = false
+
+[[d1_databases]]
+binding = "DB"
+database_name = "apphub"
+database_id = "c8a790ca-2c77-4dd7-944b-85a30c5f2147"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "apphub"
+
+# Secrets (wrangler secret put, never in this file): INVITE_TOKEN
