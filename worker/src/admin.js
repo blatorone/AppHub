@@ -157,12 +157,14 @@ export async function handleAdmin(request, env) {
           await env.DB.prepare("UPDATE registrations SET status = ?, decided_at = ? WHERE id = ? AND status = 'pending'")
             .bind(status, Date.now(), Number(form.get("id"))).run();
         }
-        return redirect("/admin");
+        return redirect("/admin/requests");
       }
     }
     return new Response("Nicht gefunden", { status: 404 });
   }
   if (url.pathname === "/admin") return dashboard(url, env);
+  if (url.pathname === "/admin/new") return newInvitePage(env);
+  if (url.pathname === "/admin/requests") return requestsPage(env);
   return new Response("Nicht gefunden", { status: 404 });
 }
 
@@ -210,19 +212,52 @@ async function createInvite(url, env, form) {
     <p><button type="button" data-link="${escapeHtml(link)}" onclick="copyLink(this)">Kopieren</button>
     <a class="button secondary" href="/admin">Zurück</a></p>
     <p class="hint">Der Empfänger öffnet den Link in Safari auf dem iPhone oder iPad, gibt Namen und Grund an und
-    wählt iPhone oder iPad und registriert das Gerät. Die Anfrage erscheint dann hier unter „Offene Anfragen“.</p>`);
+    wählt iPhone oder iPad und registriert das Gerät. Die Anfrage erscheint dann unter „Anfragen“.</p>`);
+}
+
+/** Page for a new invitation: app, for whom, validity. */
+async function newInvitePage(env) {
+  const apps = await env.DB.prepare("SELECT id, name FROM apps ORDER BY name").all();
+  const options = apps.results.map((a) =>
+    `<option value="${escapeHtml(a.id)}"${a.id === "streamwatch" ? " selected" : ""}>${escapeHtml(a.name)}</option>`).join("");
+  return page("Neuer Einladungslink", `
+    <form method="post" action="/admin/invite" class="card">
+      <label for="app">App</label><select id="app" name="app">${options}</select>
+      <label for="person">Für wen ist der Link?</label><input id="person" name="person" required maxlength="60" placeholder="Name">
+      <label for="days">Gültig</label><select id="days" name="days">${VALIDITY_DAYS.map((d) =>
+        `<option value="${d}"${d === 7 ? " selected" : ""}>${d === 1 ? "1 Tag" : `${d} Tage`}</option>`).join("")}</select>
+      <p class="hint">Jeder Link ist für eine Person. Läuft er unbenutzt ab, wird er automatisch gelöscht.</p>
+      <p><button type="submit">Link erstellen</button> <a class="button secondary" href="/admin">Zurück</a></p>
+    </form>`);
+}
+
+/** Open registration requests with approve/reject. */
+async function requestsPage(env) {
+  const pending = await env.DB.prepare(
+    `SELECT r.id, r.name, r.reason, r.reason_text, r.product, r.version, r.device_type, r.created_at, a.name AS app_name, i.person,
+            (SELECT COUNT(*) FROM registrations o WHERE o.udid = r.udid AND o.id <> r.id) AS earlier
+     FROM registrations r JOIN apps a ON a.id = r.app_id LEFT JOIN invites i ON i.id = r.invite_id
+     WHERE r.status = 'pending' ORDER BY r.created_at`
+  ).all();
+  const decision = (id, status, label, cls = "") =>
+    `<form class="inline" method="post" action="/admin/registration"><input type="hidden" name="id" value="${id}"><input type="hidden" name="status" value="${status}"><button class="${cls}" type="submit">${label}</button></form>`;
+  const cards = pending.results.length ? pending.results.map((r) => `
+    <div class="card">
+      <div class="row"><b>${escapeHtml(r.name)}</b><span class="badge pending">offen</span></div>
+      <div>${escapeHtml(r.app_name)} · ${deviceLabel(r.device_type, r.product)}</div>
+      <div>Link für: <b>${escapeHtml(r.person || "–")}</b>${r.person && sameName(r.person, r.name) ? "" : ` <span class="badge rejected">anderer Name als auf dem Link – weitergegeben?</span>`}</div>
+      <div>Grund: ${escapeHtml(REASONS[r.reason] || r.reason)}${r.reason_text ? ` – ${escapeHtml(r.reason_text)}` : ""}</div>
+      <div class="hint">${date(r.created_at)}${r.earlier ? ` · Gerät schon ${r.earlier}× bekannt` : " · neues Gerät"}</div>
+      <p>${decision(r.id, "approved", "Freigeben")} ${decision(r.id, "rejected", "Ablehnen", "secondary")}</p>
+      <p class="hint">Nach der Freigabe wird die App für dieses Gerät signiert (kommt mit dem nächsten Ausbau).</p>
+    </div>`).join("") : `<p class="hint">Keine offenen Anfragen.</p>`;
+  return page("Anfragen", `${cards}<p><a class="button secondary" href="/admin">Zurück</a></p>`);
 }
 
 async function dashboard(url, env) {
   await cleanupInvites(env);
-  const [apps, pending, invites, devices] = await Promise.all([
-    env.DB.prepare("SELECT id, name FROM apps ORDER BY name").all(),
-    env.DB.prepare(
-      `SELECT r.id, r.name, r.reason, r.reason_text, r.product, r.version, r.device_type, r.created_at, a.name AS app_name, i.person,
-              (SELECT COUNT(*) FROM registrations o WHERE o.udid = r.udid AND o.id <> r.id) AS earlier
-       FROM registrations r JOIN apps a ON a.id = r.app_id LEFT JOIN invites i ON i.id = r.invite_id
-       WHERE r.status = 'pending' ORDER BY r.created_at`
-    ).all(),
+  const [openCount, invites, devices] = await Promise.all([
+    env.DB.prepare("SELECT COUNT(*) AS n FROM registrations WHERE status = 'pending'").first(),
     env.DB.prepare(
       `SELECT i.id, i.person, i.note, i.token_enc, i.max_devices, i.expires_at, i.revoked, i.created_at, a.name AS app_name,
               (SELECT COUNT(DISTINCT udid) FROM registrations r WHERE r.invite_id = i.id) AS used
@@ -236,24 +271,7 @@ async function dashboard(url, env) {
        FROM devices d ORDER BY d.registered_at DESC`
     ).all(),
   ]);
-  // One button per app; every link is for one person, nothing to fill in.
-  const inviteButtons = apps.results.map((a) =>
-    `<form method="post" action="/admin/invite"><input type="hidden" name="app" value="${escapeHtml(a.id)}">
-      <label>Für wen ist der ${escapeHtml(a.name)}-Link?</label><input name="person" required maxlength="60" placeholder="Name">
-      <label>Gültig</label><select name="days">${VALIDITY_DAYS.map((d) => `<option value="${d}"${d === 7 ? " selected" : ""}>${d === 1 ? "1 Tag" : `${d} Tage`}</option>`).join("")}</select>
-      <p><button type="submit">Link für ${escapeHtml(a.name)} erstellen</button></p></form>`).join("");
-  const decision = (id, status, label, cls = "") =>
-    `<form class="inline" method="post" action="/admin/registration"><input type="hidden" name="id" value="${id}"><input type="hidden" name="status" value="${status}"><button class="${cls}" type="submit">${label}</button></form>`;
-  const pendingHtml = pending.results.length ? pending.results.map((r) => `
-    <div class="card">
-      <div class="row"><b>${escapeHtml(r.name)}</b><span class="badge pending">offen</span></div>
-      <div>${escapeHtml(r.app_name)} · ${deviceLabel(r.device_type, r.product)}</div>
-      <div>Link für: <b>${escapeHtml(r.person || "–")}</b>${r.person && sameName(r.person, r.name) ? "" : ` <span class="badge rejected">anderer Name als auf dem Link – weitergegeben?</span>`}</div>
-      <div>Grund: ${escapeHtml(REASONS[r.reason] || r.reason)}${r.reason_text ? ` – ${escapeHtml(r.reason_text)}` : ""}</div>
-      <div class="hint">${date(r.created_at)}${r.earlier ? ` · Gerät schon ${r.earlier}× bekannt` : " · neues Gerät"}</div>
-      <p>${decision(r.id, "approved", "Freigeben")} ${decision(r.id, "rejected", "Ablehnen", "secondary")}</p>
-      <p class="hint">Nach der Freigabe wird die App für dieses Gerät signiert (kommt mit dem nächsten Ausbau).</p>
-    </div>`).join("") : `<p class="hint">Keine offenen Anfragen.</p>`;
+  const open = openCount?.n ?? 0;
   const links = new Map(await Promise.all(invites.results.map(async (i) => [i.id, await decryptLink(env, i.token_enc)])));
   const invitesHtml = invites.results.length ? invites.results.map((i) => {
     const token = links.get(i.id);
@@ -288,9 +306,8 @@ async function dashboard(url, env) {
       </details></div>`).join("")
     || `<p class="hint">Noch keine Geräte.</p>`;
   return page("AppHub", `
-    <h2>Offene Anfragen</h2>${pendingHtml}
-    <h2>Neuer Einladungslink</h2>
-    <div class="card"><p class="hint">Jeder Link ist für eine Person und wird nur einmal angezeigt.</p>${inviteButtons}</div>
+    <p class="actions"><a class="button" href="/admin/new">Neuer Einladungslink</a>
+      <a class="button secondary counter" href="/admin/requests">Anfragen${open ? `<span class="count">${open}</span>` : ""}</a></p>
     <h2 id="invites">Einladungen</h2>${invitesHtml}
     <h2 id="devices">Geräte</h2>${devicesHtml}
     <form method="post" action="/admin/logout"><p><button class="secondary" type="submit">Abmelden</button></p></form>`);

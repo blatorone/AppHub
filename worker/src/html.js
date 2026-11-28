@@ -29,6 +29,10 @@ export function page(title, body, status = 200, headers = {}) {
   form.inline { display: inline; }
   .choices { display: flex; gap: 10px; } label.choice { flex: 1; margin: 0; padding: 12px; border: 1px solid #444; border-radius: 10px; background: #1c1c1c; font-weight: 600; }
   label.choice input { width: auto; }
+  p.actions { display: flex; gap: 10px; flex-wrap: wrap; }
+  a.counter { position: relative; }
+  .count { position: absolute; top: -8px; right: -8px; min-width: 22px; height: 22px; padding: 0 6px; box-sizing: border-box;
+    border-radius: 11px; background: #e50914; color: #fff; font-size: .8rem; line-height: 22px; text-align: center; }
 </style>
 <script>
   // Copy a link; where the browser refuses the clipboard, show it to select and copy by hand.
