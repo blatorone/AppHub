@@ -139,6 +139,12 @@ export async function handleAdmin(request, env) {
         }
         return redirect("/admin#devices");
       }
+      case "/admin/invite/person": {
+        // For whom the link is (the admin's own label).
+        const person = String(form.get("person") || "").trim().slice(0, 60);
+        if (person) await env.DB.prepare("UPDATE invites SET person = ? WHERE id = ?").bind(person, Number(form.get("id"))).run();
+        return redirect("/admin#invites");
+      }
       case "/admin/invite/delete":
         // Unused links can be deleted; used ones are only blocked (the history stays).
         await env.DB.prepare(
@@ -260,6 +266,11 @@ async function dashboard(url, env) {
       <p>${copy} <form class="inline" method="post" action="/admin/invite/state"><input type="hidden" name="id" value="${i.id}"><input type="hidden" name="revoked" value="${i.revoked ? 0 : 1}">
       <button class="secondary" type="submit">${i.revoked ? "Wieder freigeben" : "Sperren"}</button></form>
       ${i.used ? "" : `<form class="inline" method="post" action="/admin/invite/delete" onsubmit="return confirm('Link löschen?')"><input type="hidden" name="id" value="${i.id}"><button class="secondary" type="submit">Löschen</button></form>`}</p>
+      <details><summary>Name ändern</summary>
+        <form method="post" action="/admin/invite/person"><input type="hidden" name="id" value="${i.id}">
+          <label>Für wen</label><input name="person" required maxlength="60" value="${escapeHtml(i.person || i.note || "")}">
+          <p><button type="submit">Speichern</button></p></form>
+      </details>
     </div>`;
   }).join("") : `<p class="hint">Noch keine Einladungen.</p>`;
   const statusLabel = { pending: "offen", approved: "freigegeben", rejected: "abgelehnt" };
