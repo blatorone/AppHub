@@ -37,10 +37,8 @@ export async function registrationForm(env, token) {
   const options = Object.entries(REASONS).map(([key, label]) => `<option value="${key}">${escapeHtml(label)}</option>`).join("");
   const devices = Object.entries(DEVICE_TYPES).map(([key, label]) =>
     `<label class="choice"><input type="radio" name="device" value="${key}" required> ${label}</label>`).join("");
-  // A link belongs to one person: after the first registration the name is fixed.
-  const nameField = row.person
-    ? `<p>Registrierung für <b>${escapeHtml(row.person)}</b></p>`
-    : `<label for="name">Dein Name</label><input id="name" name="name" required maxlength="60" autocomplete="name">`;
+  // Everyone enters their own name, also when a link was passed on (the admin sees who the link was for).
+  const nameField = `<label for="name">Dein Name</label><input id="name" name="name" required maxlength="60" autocomplete="name">`;
   return page(`${row.app_name} – Gerät registrieren`, `
     <p>Damit ${escapeHtml(row.app_name)} auf diesem iPhone oder iPad installiert werden kann, meldet das Gerät einmal
     seine Gerätekennung (UDID). Danach prüft der Betreiber die Anfrage.</p>
@@ -63,7 +61,7 @@ export async function profile(request, env, token) {
   const { invite: row, error } = await invite(env, token);
   if (error) return error;
   const url = new URL(request.url);
-  const name = row.person || (url.searchParams.get("name") || "").trim().slice(0, 60);
+  const name = (url.searchParams.get("name") || "").trim().slice(0, 60);
   const device = url.searchParams.get("device") || "";
   const reason = url.searchParams.get("reason") || "";
   const text = (url.searchParams.get("text") || "").trim().slice(0, 200) || null;
@@ -147,8 +145,6 @@ export async function callback(request, env) {
       `INSERT INTO registrations (invite_id, app_id, udid, name, reason, reason_text, product, version, device_type, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(pending.invite_id, pending.app_id, udid, pending.name, pending.reason, pending.reason_text, product, version, pending.device_type, now),
-    // The first registration binds the link to this person.
-    env.DB.prepare("UPDATE invites SET person = ? WHERE id = ? AND person IS NULL").bind(pending.name, pending.invite_id),
     env.DB.prepare("UPDATE udid_requests SET udid = ? WHERE challenge = ?").bind(udid, challenge),
   ]);
   // iOS opens the redirect target in Safari.

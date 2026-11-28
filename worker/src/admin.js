@@ -7,6 +7,12 @@
 import { date, escapeHtml, page, randomToken, sha256, REASONS } from "./html.js";
 import { DEVICE_TYPES } from "./register.js";
 
+/** Names compared without case and spaces (a link passed on shows a different name). */
+function sameName(a, b) {
+  const clean = (text) => String(text).toLowerCase().replace(/\s+/g, "");
+  return clean(a) === clean(b);
+}
+
 /** "iPhone" or "iPad" as chosen, with a warning when the reported model is something else. */
 function deviceLabel(type, product) {
   const chosen = DEVICE_TYPES[type] || "Gerät";
@@ -160,13 +166,16 @@ async function createInvite(url, env, form) {
   const app = String(form.get("app") || "");
   const exists = await env.DB.prepare("SELECT name FROM apps WHERE id = ?").bind(app).first();
   if (!exists) return redirect("/admin");
+  // For whom the link is (required); the person still enters their own name when registering.
+  const person = String(form.get("person") || "").trim().slice(0, 60);
+  if (!person) return redirect("/admin");
   const token = randomToken();
-  await env.DB.prepare("INSERT INTO invites (token_hash, app_id, created_at) VALUES (?, ?, ?)")
-    .bind(await sha256(token), app, Date.now()).run();
+  await env.DB.prepare("INSERT INTO invites (token_hash, app_id, person, created_at) VALUES (?, ?, ?, ?)")
+    .bind(await sha256(token), app, person, Date.now()).run();
   const link = `${url.origin}/i/${token}`;
   return page("Einladungslink erstellt", `
-    <p>Für <b>${escapeHtml(exists.name)}</b>, für <b>eine Person</b>: Mit der ersten Registrierung wird ihr Name an den Link
-    gebunden; weitere Geräte (z. B. iPad zum iPhone) gehen nur unter diesem Namen. Der Link wird <b>nur jetzt</b> angezeigt –
+    <p>${escapeHtml(exists.name)}-Link für <b>${escapeHtml(person)}</b>. Wer ihn öffnet, trägt trotzdem den eigenen Namen ein;
+    weicht er ab, siehst du das bei der Anfrage. Der Link wird <b>nur jetzt</b> angezeigt –
     kopieren und verschicken. Gespeichert wird nur eine Prüfsumme; geht er verloren, einfach einen neuen erstellen.</p>
     <p class="link" id="link">${escapeHtml(link)}</p>
     <p><button type="button" onclick="navigator.clipboard.writeText(document.getElementById('link').textContent).then(()=>this.textContent='Kopiert')">Kopieren</button>
@@ -199,13 +208,16 @@ async function dashboard(env) {
   ]);
   // One button per app; every link is for one person, nothing to fill in.
   const inviteButtons = apps.results.map((a) =>
-    `<form class="inline" method="post" action="/admin/invite"><input type="hidden" name="app" value="${escapeHtml(a.id)}"><button type="submit">Link für ${escapeHtml(a.name)} erstellen</button></form>`).join(" ");
+    `<form method="post" action="/admin/invite"><input type="hidden" name="app" value="${escapeHtml(a.id)}">
+      <label>Für wen ist der ${escapeHtml(a.name)}-Link?</label><input name="person" required maxlength="60" placeholder="Name">
+      <p><button type="submit">Link für ${escapeHtml(a.name)} erstellen</button></p></form>`).join("");
   const decision = (id, status, label, cls = "") =>
     `<form class="inline" method="post" action="/admin/registration"><input type="hidden" name="id" value="${id}"><input type="hidden" name="status" value="${status}"><button class="${cls}" type="submit">${label}</button></form>`;
   const pendingHtml = pending.results.length ? pending.results.map((r) => `
     <div class="card">
       <div class="row"><b>${escapeHtml(r.name)}</b><span class="badge pending">offen</span></div>
       <div>${escapeHtml(r.app_name)} · ${deviceLabel(r.device_type, r.product)}</div>
+      <div>Link für: <b>${escapeHtml(r.person || "–")}</b>${r.person && sameName(r.person, r.name) ? "" : ` <span class="badge rejected">anderer Name als auf dem Link – weitergegeben?</span>`}</div>
       <div>Grund: ${escapeHtml(REASONS[r.reason] || r.reason)}${r.reason_text ? ` – ${escapeHtml(r.reason_text)}` : ""}</div>
       <div class="hint">${date(r.created_at)}${r.earlier ? ` · Gerät schon ${r.earlier}× bekannt` : " · neues Gerät"}</div>
       <p>${decision(r.id, "approved", "Freigeben")} ${decision(r.id, "rejected", "Ablehnen", "secondary")}</p>
@@ -215,7 +227,7 @@ async function dashboard(env) {
     const expired = i.expires_at && i.expires_at < Date.now();
     const state = i.revoked ? ["revoked", "gesperrt"] : expired ? ["revoked", "abgelaufen"] : ["approved", "aktiv"];
     return `<div class="card">
-      <div class="row"><b>${escapeHtml(i.person || i.note || "noch nicht benutzt")}</b><span class="badge ${state[0]}">${state[1]}</span></div>
+      <div class="row"><b>Für: ${escapeHtml(i.person || i.note || "–")}</b><span class="badge ${state[0]}">${state[1]}</span></div>
       <div>${escapeHtml(i.app_name)} · Geräte: ${i.used}${i.max_devices ? ` von ${i.max_devices}` : ""} · erstellt ${date(i.created_at)}${i.expires_at ? ` · gültig bis ${date(i.expires_at)}` : ""}</div>
       <p><form class="inline" method="post" action="/admin/invite/state"><input type="hidden" name="id" value="${i.id}"><input type="hidden" name="revoked" value="${i.revoked ? 0 : 1}">
       <button class="secondary" type="submit">${i.revoked ? "Wieder freigeben" : "Sperren"}</button></form>
@@ -239,7 +251,7 @@ async function dashboard(env) {
   return page("AppHub", `
     <h2>Offene Anfragen</h2>${pendingHtml}
     <h2>Neuer Einladungslink</h2>
-    <div class="card"><p class="hint">Jeder Link ist für eine Person und wird nur einmal angezeigt.</p><p>${inviteButtons}</p></div>
+    <div class="card"><p class="hint">Jeder Link ist für eine Person und wird nur einmal angezeigt.</p>${inviteButtons}</div>
     <h2 id="invites">Einladungen</h2>${invitesHtml}
     <h2 id="devices">Geräte</h2>${devicesHtml}
     <form method="post" action="/admin/logout"><p><button class="secondary" type="submit">Abmelden</button></p></form>`);
