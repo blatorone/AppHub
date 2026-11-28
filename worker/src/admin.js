@@ -35,9 +35,11 @@ async function client(request) {
   return sha256(`login:${request.headers.get("CF-Connecting-IP") || "unknown"}`);
 }
 
+// A form from this site: the Origin header, or (browsers that send "null" or nothing) Sec-Fetch-Site.
 function sameOrigin(request) {
   const origin = request.headers.get("Origin");
-  return origin === new URL(request.url).origin;
+  if (origin && origin !== "null") return origin === new URL(request.url).origin;
+  return request.headers.get("Sec-Fetch-Site") === "same-origin";
 }
 
 function redirect(location, headers = {}) {

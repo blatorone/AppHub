@@ -30,7 +30,7 @@ export function page(title, body, status = 200, headers = {}) {
 </style></head>
 <body><main><h1>${escapeHtml(title)}</h1>${body}</main></body></html>`, {
     status,
-    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", ...headers },
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "same-origin", ...headers },
   });
 }
 
