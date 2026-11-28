@@ -384,7 +384,9 @@ async function appDevicesPage(url, env, appId) {
       : `<span class="hint">Kein kopierbarer Link – „Installationslink neu“ erstellt einen.</span>`;
     const current = latest && d.last_install_build === latest.build;
     const installed = d.last_install_at
-      ? `<span class="badge ${current ? "approved" : "pending"}">installiert ${date(d.last_install_at)} · Build ${escapeHtml(d.last_install_build)}${current ? "" : " – Update verfügbar"}</span>`
+      ? (current
+        ? `<span class="badge approved" title="installiert ${date(d.last_install_at)}">aktuell · Build ${escapeHtml(d.last_install_build)}</span>`
+        : `<span class="badge pending" title="installiert ${date(d.last_install_at)}">Build ${escapeHtml(d.last_install_build)} installiert · Update auf Build ${escapeHtml(latest?.build ?? "?")}</span>`)
       : `<span class="badge">noch nicht installiert</span>`;
     return `<div class="card"><div class="row"><b>${escapeHtml(d.name || "ohne Namen")}</b>${installed}</div>
       <div>${deviceLabel(d.device_type, d.product)} · freigegeben ${date(d.decided_at || d.created_at)}${d.apple_registered ? "" : " · noch nicht bei Apple"}</div>
