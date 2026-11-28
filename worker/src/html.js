@@ -33,6 +33,11 @@ export function page(title, body, status = 200, headers = {}) {
   a.counter { position: relative; }
   .count { position: absolute; top: -8px; right: -8px; min-width: 22px; height: 22px; padding: 0 6px; box-sizing: border-box;
     border-radius: 11px; background: #e50914; color: #fff; font-size: .8rem; line-height: 22px; text-align: center; }
+  /* Start page: the four sections as large buttons, one under the other on the phone. */
+  p.menu { flex-direction: column; gap: 14px; } p.menu a.button { text-align: center; padding: 16px 20px; }
+  p.stats { display: flex; gap: 8px; flex-wrap: wrap; }
+  .stat { background: #1c1c1c; border: 1px solid #2c2c2c; border-radius: 10px; padding: 6px 10px; font-size: .9rem; }
+  .stat b { margin-left: 4px; }
 </style>
 <script>
   // Copy a link; where the browser refuses the clipboard, show it to select and copy by hand.

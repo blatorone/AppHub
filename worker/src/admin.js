@@ -125,7 +125,7 @@ export async function handleAdmin(request, env) {
             ).bind(name, type, id),
           ]);
         }
-        return redirect("/admin#devices");
+        return redirect("/admin/devices");
       }
       case "/admin/device/delete": {
         // Only before the device was registered at Apple: then nothing is used up there and it can go completely.
@@ -137,7 +137,7 @@ export async function handleAdmin(request, env) {
             env.DB.prepare("DELETE FROM devices WHERE udid = ?").bind(device.udid),
           ]);
         }
-        return redirect("/admin#devices");
+        return redirect("/admin/devices");
       }
       case "/admin/invite/person": {
         // For whom the link is (the admin's own label).
@@ -162,7 +162,8 @@ export async function handleAdmin(request, env) {
     }
     return new Response("Nicht gefunden", { status: 404 });
   }
-  if (url.pathname === "/admin") return dashboard(url, env);
+  if (url.pathname === "/admin") return dashboard(env);
+  if (url.pathname === "/admin/devices") return devicesPage(env);
   if (url.pathname === "/admin/new") return newInvitePage(env);
   if (url.pathname === "/admin/requests") return requestsPage(env);
   if (url.pathname === "/admin/invites") return invitesPage(url, env);
@@ -252,7 +253,11 @@ async function requestsPage(env) {
       <p>${decision(r.id, "approved", "Freigeben")} ${decision(r.id, "rejected", "Ablehnen", "secondary")}</p>
       <p class="hint">Nach der Freigabe wird die App für dieses Gerät signiert (kommt mit dem nächsten Ausbau).</p>
     </div>`).join("") : `<p class="hint">Keine offenen Anfragen.</p>`;
-  return page("Anfragen", `${cards}<p><a class="button secondary" href="/admin">Zurück</a></p>`);
+  const counts = await env.DB.prepare(
+    `SELECT SUM(status = 'pending') AS pending, SUM(status = 'approved') AS approved, SUM(status = 'rejected') AS rejected FROM registrations`
+  ).first();
+  return page("Anfragen", `${stats([["Offen", counts?.pending], ["Freigegeben", counts?.approved], ["Abgelehnt", counts?.rejected]])}
+    ${cards}<p><a class="button secondary" href="/admin">Zurück</a></p>`);
 }
 
 /** Sent invitations with copy, block, delete and rename. */
@@ -282,16 +287,23 @@ async function invitesPage(url, env) {
       </details>
     </div>`;
   }).join("") : `<p class="hint">Noch keine Einladungen.</p>`;
-  return page("Einladungen", `${cards}<p><a class="button secondary" href="/admin">Zurück</a></p>`);
+  const now = Date.now();
+  const all = invites.results;
+  const usable = (i) => !i.revoked && !(i.expires_at && i.expires_at < now);
+  return page("Einladungen", `${stats([
+    ["Aktiv", all.filter(usable).length], ["Benutzt", all.filter((i) => i.used > 0).length],
+    ["Gesperrt", all.filter((i) => i.revoked).length], ["Abgelaufen", all.filter((i) => !i.revoked && i.expires_at && i.expires_at < now).length],
+  ])}${cards}<p><a class="button secondary" href="/admin">Zurück</a></p>`);
 }
 
-async function dashboard(url, env) {
-  await cleanupInvites(env);
-  const now = Date.now();
-  const [openCount, activeInvites, devices] = await Promise.all([
-    env.DB.prepare("SELECT COUNT(*) AS n FROM registrations WHERE status = 'pending'").first(),
-    // Links that can still be used: not blocked, not expired.
-    env.DB.prepare("SELECT COUNT(*) AS n FROM invites WHERE revoked = 0 AND (expires_at IS NULL OR expires_at > ?)").bind(now).first(),
+/** A row of numbers at the top of a page ("Offen 2 · Freigegeben 5 …"). */
+function stats(entries) {
+  return `<p class="stats">${entries.map(([label, value]) => `<span class="stat">${escapeHtml(label)} <b>${value ?? 0}</b></span>`).join("")}</p>`;
+}
+
+/** Registered devices with their state, edit and delete. */
+async function devicesPage(env) {
+  const [devices, counts] = await Promise.all([
     env.DB.prepare(
       `SELECT d.rowid AS id, d.name, d.product, d.registered_at, d.apple_registered,
               (SELECT device_type FROM registrations r WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS device_type,
@@ -299,11 +311,16 @@ async function dashboard(url, env) {
               (SELECT a.name FROM registrations r JOIN apps a ON a.id = r.app_id WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS app_name
        FROM devices d ORDER BY d.registered_at DESC`
     ).all(),
+    env.DB.prepare(
+      `SELECT COUNT(*) AS total, SUM(apple_registered) AS apple,
+              SUM(CASE WHEN s = 'approved' THEN 1 ELSE 0 END) AS approved,
+              SUM(CASE WHEN s = 'pending' THEN 1 ELSE 0 END) AS pending,
+              SUM(CASE WHEN s = 'rejected' THEN 1 ELSE 0 END) AS rejected
+       FROM (SELECT d.apple_registered, (SELECT status FROM registrations r WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS s FROM devices d)`
+    ).first(),
   ]);
-  const open = openCount?.n ?? 0;
-  const active = activeInvites?.n ?? 0;
-  const statusLabel = { pending: "offen", approved: "freigegeben", rejected: "abgelehnt" };
-  const devicesHtml = devices.results.map((d) => `<div class="card"><div class="row"><b>${escapeHtml(d.name || "ohne Namen")}</b>
+  const statusLabel = { pending: "wartet auf Freigabe", approved: "freigegeben", rejected: "abgelehnt" };
+  const cards = devices.results.map((d) => `<div class="card"><div class="row"><b>${escapeHtml(d.name || "ohne Namen")}</b>
       <span class="badge ${escapeHtml(d.status || "")}">${escapeHtml(statusLabel[d.status] || "–")}</span></div>
       <div>${deviceLabel(d.device_type, d.product)} · ${escapeHtml(d.app_name || "–")} · registriert ${date(d.registered_at)}${d.apple_registered ? " · bei Apple registriert" : " · noch nicht bei Apple"}</div>
       <details><summary>Bearbeiten</summary>
@@ -314,12 +331,28 @@ async function dashboard(url, env) {
           <p><button type="submit">Speichern</button></p>
         </form>
         ${d.apple_registered ? "" : `<form method="post" action="/admin/device/delete" onsubmit="return confirm('Gerät und seine Anfragen ganz löschen?')"><input type="hidden" name="id" value="${d.id}"><p><button class="secondary" type="submit">Löschen</button></p></form>`}
-      </details></div>`).join("")
-    || `<p class="hint">Noch keine Geräte.</p>`;
+      </details></div>`).join("") || `<p class="hint">Noch keine Geräte.</p>`;
+  return page("Geräte", `${stats([
+    ["Registriert", counts?.total], ["Freigegeben", counts?.approved], ["Warten auf Freigabe", counts?.pending],
+    ["Abgelehnt", counts?.rejected], ["Bei Apple registriert", counts?.apple],
+  ])}${cards}<p><a class="button secondary" href="/admin">Zurück</a></p>`);
+}
+
+async function dashboard(env) {
+  await cleanupInvites(env);
+  const now = Date.now();
+  const [open, active, devices] = await Promise.all([
+    env.DB.prepare("SELECT COUNT(*) AS n FROM registrations WHERE status = 'pending'").first(),
+    // Links that can still be used: not blocked, not expired.
+    env.DB.prepare("SELECT COUNT(*) AS n FROM invites WHERE revoked = 0 AND (expires_at IS NULL OR expires_at > ?)").bind(now).first(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM devices").first(),
+  ]);
+  const button = (href, label, count, cls = "secondary") =>
+    `<a class="button ${cls} counter" href="${href}">${label}${count ? `<span class="count">${count}</span>` : ""}</a>`;
   return page("AppHub", `
-    <p class="actions"><a class="button" href="/admin/new">Neuer Einladungslink</a>
-      <a class="button secondary counter" href="/admin/requests">Anfragen${open ? `<span class="count">${open}</span>` : ""}</a>
-      <a class="button secondary counter" href="/admin/invites">Einladungen${active ? `<span class="count">${active}</span>` : ""}</a></p>
-    <h2 id="devices">Geräte</h2>${devicesHtml}
+    <p class="actions menu">${button("/admin/new", "Neuer Einladungslink", 0, "")}
+      ${button("/admin/requests", "Anfragen", open?.n)}
+      ${button("/admin/invites", "Einladungen", active?.n)}
+      ${button("/admin/devices", "Geräte", devices?.n)}</p>
     <form method="post" action="/admin/logout"><p><button class="secondary" type="submit">Abmelden</button></p></form>`);
 }
