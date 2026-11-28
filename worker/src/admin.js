@@ -5,6 +5,14 @@
 // passwords lock the client out for 15 minutes.
 
 import { date, escapeHtml, page, randomToken, sha256, REASONS } from "./html.js";
+import { DEVICE_TYPES } from "./register.js";
+
+/** "iPhone" or "iPad" as chosen, with a warning when the reported model is something else. */
+function deviceLabel(type, product) {
+  const chosen = DEVICE_TYPES[type] || "Gerät";
+  const mismatch = type && product && !product.toLowerCase().startsWith(type);
+  return `${chosen}${product ? ` (${escapeHtml(product)})` : ""}${mismatch ? ` <span class="badge rejected">passt nicht zur Auswahl</span>` : ""}`;
+}
 
 const SESSION_MS = 12 * 60 * 60 * 1000;
 const LOCK_MS = 15 * 60 * 1000;
@@ -76,6 +84,40 @@ export async function handleAdmin(request, env) {
       case "/admin/invite/state":
         await env.DB.prepare("UPDATE invites SET revoked = ? WHERE id = ?").bind(form.get("revoked") === "1" ? 1 : 0, Number(form.get("id"))).run();
         return redirect("/admin#invites");
+      case "/admin/device": {
+        // Name and device type of a device (rowid), also on its latest registration.
+        const id = Number(form.get("id"));
+        const name = String(form.get("name") || "").trim().slice(0, 60);
+        const type = String(form.get("device") || "");
+        if (name && type in DEVICE_TYPES) {
+          await env.DB.batch([
+            env.DB.prepare("UPDATE devices SET name = ? WHERE rowid = ?").bind(name, id),
+            env.DB.prepare(
+              `UPDATE registrations SET name = ?, device_type = ? WHERE id =
+               (SELECT r.id FROM registrations r JOIN devices d ON d.udid = r.udid WHERE d.rowid = ? ORDER BY r.created_at DESC LIMIT 1)`
+            ).bind(name, type, id),
+          ]);
+        }
+        return redirect("/admin#devices");
+      }
+      case "/admin/device/delete": {
+        // Only before the device was registered at Apple: then nothing is used up there and it can go completely.
+        const device = await env.DB.prepare("SELECT udid, apple_registered FROM devices WHERE rowid = ?").bind(Number(form.get("id"))).first();
+        if (device && !device.apple_registered) {
+          await env.DB.batch([
+            env.DB.prepare("DELETE FROM registrations WHERE udid = ?").bind(device.udid),
+            env.DB.prepare("DELETE FROM udid_requests WHERE udid = ?").bind(device.udid),
+            env.DB.prepare("DELETE FROM devices WHERE udid = ?").bind(device.udid),
+          ]);
+        }
+        return redirect("/admin#devices");
+      }
+      case "/admin/invite/delete":
+        // Unused links can be deleted; used ones are only blocked (the history stays).
+        await env.DB.prepare(
+          "DELETE FROM invites WHERE id = ? AND NOT EXISTS (SELECT 1 FROM registrations r WHERE r.invite_id = invites.id)"
+        ).bind(Number(form.get("id"))).run();
+        return redirect("/admin#invites");
       case "/admin/registration": {
         const status = form.get("status");
         if (status === "approved" || status === "rejected") {
@@ -118,52 +160,52 @@ async function createInvite(url, env, form) {
   const app = String(form.get("app") || "");
   const exists = await env.DB.prepare("SELECT name FROM apps WHERE id = ?").bind(app).first();
   if (!exists) return redirect("/admin");
-  const note = String(form.get("note") || "").trim().slice(0, 80) || null;
-  const max = Number(form.get("max")) || null;
-  const days = Number(form.get("days")) || null;
   const token = randomToken();
-  await env.DB.prepare(
-    "INSERT INTO invites (token_hash, app_id, note, max_devices, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)"
-  ).bind(await sha256(token), app, note, max && max > 0 ? max : null, days && days > 0 ? Date.now() + days * 86_400_000 : null, Date.now()).run();
+  await env.DB.prepare("INSERT INTO invites (token_hash, app_id, created_at) VALUES (?, ?, ?)")
+    .bind(await sha256(token), app, Date.now()).run();
   const link = `${url.origin}/i/${token}`;
   return page("Einladungslink erstellt", `
-    <p>Für <b>${escapeHtml(exists.name)}</b>${note ? ` (${escapeHtml(note)})` : ""}. Dieser Link wird <b>nur jetzt</b> angezeigt –
+    <p>Für <b>${escapeHtml(exists.name)}</b>, für <b>eine Person</b>: Mit der ersten Registrierung wird ihr Name an den Link
+    gebunden; weitere Geräte (z. B. iPad zum iPhone) gehen nur unter diesem Namen. Der Link wird <b>nur jetzt</b> angezeigt –
     kopieren und verschicken. Gespeichert wird nur eine Prüfsumme; geht er verloren, einfach einen neuen erstellen.</p>
     <p class="link" id="link">${escapeHtml(link)}</p>
     <p><button type="button" onclick="navigator.clipboard.writeText(document.getElementById('link').textContent).then(()=>this.textContent='Kopiert')">Kopieren</button>
     <a class="button secondary" href="/admin">Zurück</a></p>
     <p class="hint">Der Empfänger öffnet den Link in Safari auf dem iPhone oder iPad, gibt Namen und Grund an und
-    registriert das Gerät. Die Anfrage erscheint dann hier unter „Offene Anfragen“.</p>`);
+    wählt iPhone oder iPad und registriert das Gerät. Die Anfrage erscheint dann hier unter „Offene Anfragen“.</p>`);
 }
 
 async function dashboard(env) {
   const [apps, pending, invites, devices] = await Promise.all([
     env.DB.prepare("SELECT id, name FROM apps ORDER BY name").all(),
     env.DB.prepare(
-      `SELECT r.id, r.name, r.reason, r.reason_text, r.product, r.version, r.created_at, a.name AS app_name, i.note,
+      `SELECT r.id, r.name, r.reason, r.reason_text, r.product, r.version, r.device_type, r.created_at, a.name AS app_name, i.person,
               (SELECT COUNT(*) FROM registrations o WHERE o.udid = r.udid AND o.id <> r.id) AS earlier
        FROM registrations r JOIN apps a ON a.id = r.app_id LEFT JOIN invites i ON i.id = r.invite_id
        WHERE r.status = 'pending' ORDER BY r.created_at`
     ).all(),
     env.DB.prepare(
-      `SELECT i.id, i.note, i.max_devices, i.expires_at, i.revoked, i.created_at, a.name AS app_name,
+      `SELECT i.id, i.person, i.note, i.max_devices, i.expires_at, i.revoked, i.created_at, a.name AS app_name,
               (SELECT COUNT(DISTINCT udid) FROM registrations r WHERE r.invite_id = i.id) AS used
        FROM invites i JOIN apps a ON a.id = i.app_id ORDER BY i.created_at DESC LIMIT 100`
     ).all(),
     env.DB.prepare(
-      `SELECT d.name, d.product, d.registered_at,
+      `SELECT d.rowid AS id, d.name, d.product, d.registered_at, d.apple_registered,
+              (SELECT device_type FROM registrations r WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS device_type,
               (SELECT status FROM registrations r WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS status,
               (SELECT a.name FROM registrations r JOIN apps a ON a.id = r.app_id WHERE r.udid = d.udid ORDER BY r.created_at DESC LIMIT 1) AS app_name
        FROM devices d ORDER BY d.registered_at DESC`
     ).all(),
   ]);
-  const appOptions = apps.results.map((a) => `<option value="${escapeHtml(a.id)}"${a.id === "streamwatch" ? " selected" : ""}>${escapeHtml(a.name)}</option>`).join("");
+  // One button per app; every link is for one person, nothing to fill in.
+  const inviteButtons = apps.results.map((a) =>
+    `<form class="inline" method="post" action="/admin/invite"><input type="hidden" name="app" value="${escapeHtml(a.id)}"><button type="submit">Link für ${escapeHtml(a.name)} erstellen</button></form>`).join(" ");
   const decision = (id, status, label, cls = "") =>
     `<form class="inline" method="post" action="/admin/registration"><input type="hidden" name="id" value="${id}"><input type="hidden" name="status" value="${status}"><button class="${cls}" type="submit">${label}</button></form>`;
   const pendingHtml = pending.results.length ? pending.results.map((r) => `
     <div class="card">
       <div class="row"><b>${escapeHtml(r.name)}</b><span class="badge pending">offen</span></div>
-      <div>${escapeHtml(r.app_name)} · ${escapeHtml(r.product || "Gerät")}${r.note ? ` · Link: ${escapeHtml(r.note)}` : ""}</div>
+      <div>${escapeHtml(r.app_name)} · ${deviceLabel(r.device_type, r.product)}</div>
       <div>Grund: ${escapeHtml(REASONS[r.reason] || r.reason)}${r.reason_text ? ` – ${escapeHtml(r.reason_text)}` : ""}</div>
       <div class="hint">${date(r.created_at)}${r.earlier ? ` · Gerät schon ${r.earlier}× bekannt` : " · neues Gerät"}</div>
       <p>${decision(r.id, "approved", "Freigeben")} ${decision(r.id, "rejected", "Ablehnen", "secondary")}</p>
@@ -173,28 +215,32 @@ async function dashboard(env) {
     const expired = i.expires_at && i.expires_at < Date.now();
     const state = i.revoked ? ["revoked", "gesperrt"] : expired ? ["revoked", "abgelaufen"] : ["approved", "aktiv"];
     return `<div class="card">
-      <div class="row"><b>${escapeHtml(i.note || "ohne Notiz")}</b><span class="badge ${state[0]}">${state[1]}</span></div>
+      <div class="row"><b>${escapeHtml(i.person || i.note || "noch nicht benutzt")}</b><span class="badge ${state[0]}">${state[1]}</span></div>
       <div>${escapeHtml(i.app_name)} · Geräte: ${i.used}${i.max_devices ? ` von ${i.max_devices}` : ""} · erstellt ${date(i.created_at)}${i.expires_at ? ` · gültig bis ${date(i.expires_at)}` : ""}</div>
-      <form method="post" action="/admin/invite/state"><input type="hidden" name="id" value="${i.id}"><input type="hidden" name="revoked" value="${i.revoked ? 0 : 1}">
-      <p><button class="secondary" type="submit">${i.revoked ? "Wieder freigeben" : "Sperren"}</button></p></form>
+      <p><form class="inline" method="post" action="/admin/invite/state"><input type="hidden" name="id" value="${i.id}"><input type="hidden" name="revoked" value="${i.revoked ? 0 : 1}">
+      <button class="secondary" type="submit">${i.revoked ? "Wieder freigeben" : "Sperren"}</button></form>
+      ${i.used ? "" : `<form class="inline" method="post" action="/admin/invite/delete" onsubmit="return confirm('Link löschen?')"><input type="hidden" name="id" value="${i.id}"><button class="secondary" type="submit">Löschen</button></form>`}</p>
     </div>`;
   }).join("") : `<p class="hint">Noch keine Einladungen.</p>`;
   const statusLabel = { pending: "offen", approved: "freigegeben", rejected: "abgelehnt" };
   const devicesHtml = devices.results.map((d) => `<div class="card"><div class="row"><b>${escapeHtml(d.name || "ohne Namen")}</b>
       <span class="badge ${escapeHtml(d.status || "")}">${escapeHtml(statusLabel[d.status] || "–")}</span></div>
-      <div>${escapeHtml(d.product || "Gerät")} · ${escapeHtml(d.app_name || "–")} · registriert ${date(d.registered_at)}</div></div>`).join("")
+      <div>${deviceLabel(d.device_type, d.product)} · ${escapeHtml(d.app_name || "–")} · registriert ${date(d.registered_at)}${d.apple_registered ? " · bei Apple registriert" : " · noch nicht bei Apple"}</div>
+      <details><summary>Bearbeiten</summary>
+        <form method="post" action="/admin/device"><input type="hidden" name="id" value="${d.id}">
+          <label>Name</label><input name="name" required maxlength="60" value="${escapeHtml(d.name || "")}">
+          <label>Gerät</label><select name="device">${Object.entries(DEVICE_TYPES).map(([key, label]) =>
+            `<option value="${key}"${(d.device_type || (d.product?.toLowerCase().startsWith("ipad") ? "ipad" : "iphone")) === key ? " selected" : ""}>${label}</option>`).join("")}</select>
+          <p><button type="submit">Speichern</button></p>
+        </form>
+        ${d.apple_registered ? "" : `<form method="post" action="/admin/device/delete" onsubmit="return confirm('Gerät und seine Anfragen ganz löschen?')"><input type="hidden" name="id" value="${d.id}"><p><button class="secondary" type="submit">Löschen</button></p></form>`}
+      </details></div>`).join("")
     || `<p class="hint">Noch keine Geräte.</p>`;
   return page("AppHub", `
     <h2>Offene Anfragen</h2>${pendingHtml}
     <h2>Neuer Einladungslink</h2>
-    <form method="post" action="/admin/invite" class="card">
-      <label for="app">App</label><select id="app" name="app">${appOptions}</select>
-      <label for="note">Für wen / Notiz</label><input id="note" name="note" maxlength="80" placeholder="z. B. Michael">
-      <label for="max">Höchstens Geräte (leer = unbegrenzt)</label><input id="max" name="max" type="number" min="1" max="20">
-      <label for="days">Gültig (Tage, leer = unbegrenzt)</label><input id="days" name="days" type="number" min="1" max="365">
-      <p><button type="submit">Link erstellen</button></p>
-    </form>
+    <div class="card"><p class="hint">Jeder Link ist für eine Person und wird nur einmal angezeigt.</p><p>${inviteButtons}</p></div>
     <h2 id="invites">Einladungen</h2>${invitesHtml}
-    <h2>Geräte</h2>${devicesHtml}
+    <h2 id="devices">Geräte</h2>${devicesHtml}
     <form method="post" action="/admin/logout"><p><button class="secondary" type="submit">Abmelden</button></p></form>`);
 }

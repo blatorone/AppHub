@@ -27,6 +27,8 @@ export function page(title, body, status = 200, headers = {}) {
   .badge.pending { background: #7a5200; } .badge.approved { background: #1d6b3b; } .badge.rejected, .badge.revoked { background: #6b1d1d; }
   .link { word-break: break-all; background: #000; padding: 12px; border-radius: 10px; font-family: ui-monospace, monospace; }
   form.inline { display: inline; }
+  .choices { display: flex; gap: 10px; } label.choice { flex: 1; margin: 0; padding: 12px; border: 1px solid #444; border-radius: 10px; background: #1c1c1c; font-weight: 600; }
+  label.choice input { width: auto; }
 </style></head>
 <body><main><h1>${escapeHtml(title)}</h1>${body}</main></body></html>`, {
     status,
