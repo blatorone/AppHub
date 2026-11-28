@@ -118,7 +118,8 @@ export async function handleAdmin(request, env) {
             ).bind(name, type, id),
           ]);
         }
-        return redirect("/admin/devices");
+        const back = String(form.get("app") || "");
+        return redirect(/^[a-z0-9-]+$/.test(back) ? `/admin/devices/${back}` : "/admin/devices");
       }
       case "/admin/device/delete": {
         // Only before the device was registered at Apple: then nothing is used up there and it can go completely.
@@ -159,6 +160,8 @@ export async function handleAdmin(request, env) {
   }
   if (url.pathname === "/admin") return dashboard(env);
   if (url.pathname === "/admin/devices") return devicesPage(env);
+  const appDevices = url.pathname.match(/^\/admin\/devices\/([a-z0-9-]+)$/);
+  if (appDevices) return appDevicesPage(url, env, appDevices[1]);
   if (url.pathname === "/admin/new") return newInvitePage(env);
   if (url.pathname === "/admin/requests") return requestsPage(env);
   if (url.pathname === "/admin/invites") return invitesPage(url, env);
@@ -289,22 +292,28 @@ async function requestsPage(env) {
 }
 
 /** Sent invitations with copy, block, delete and rename. */
+// An invitation is "open" while nobody of it is approved yet: unused, or its request still waits.
+const OPEN_INVITE = `NOT EXISTS (SELECT 1 FROM registrations r WHERE r.invite_id = i.id AND r.status = 'approved')`;
+
+/** Open invitations (valid, not used or not yet approved), blocked ones folded below. */
 async function invitesPage(url, env) {
   await cleanupInvites(env);
+  const now = Date.now();
   const invites = await env.DB.prepare(
-    `SELECT i.id, i.person, i.note, i.token_enc, i.max_devices, i.expires_at, i.revoked, i.created_at, a.name AS app_name,
-            (SELECT COUNT(DISTINCT udid) FROM registrations r WHERE r.invite_id = i.id) AS used
-     FROM invites i JOIN apps a ON a.id = i.app_id ORDER BY i.created_at DESC LIMIT 100`
+    `SELECT i.id, i.person, i.note, i.token_enc, i.expires_at, i.revoked, i.created_at, a.name AS app_name,
+            (SELECT COUNT(*) FROM registrations r WHERE r.invite_id = i.id AND r.status = 'pending') AS waiting,
+            (SELECT COUNT(*) FROM registrations r WHERE r.invite_id = i.id) AS used
+     FROM invites i JOIN apps a ON a.id = i.app_id WHERE ${OPEN_INVITE} ORDER BY i.created_at DESC LIMIT 100`
   ).all();
   const links = new Map(await Promise.all(invites.results.map(async (i) => [i.id, await decryptLink(env, i.token_enc)])));
-  const cards = invites.results.length ? invites.results.map((i) => {
+  const card = (i) => {
     const token = links.get(i.id);
     const copy = token && !i.revoked ? `<button type="button" data-link="${url.origin}/i/${token}" onclick="copyLink(this)">Link kopieren</button>` : "";
-    const expired = i.expires_at && i.expires_at < Date.now();
-    const state = i.revoked ? ["revoked", "gesperrt"] : expired ? ["revoked", "abgelaufen"] : ["approved", "aktiv"];
+    const expired = i.expires_at && i.expires_at < now;
+    const state = i.revoked ? ["revoked", "gesperrt"] : expired ? ["revoked", "abgelaufen"] : i.waiting ? ["pending", "Anfrage offen"] : ["approved", "noch nicht benutzt"];
     return `<div class="card">
       <div class="row"><b>Für: ${escapeHtml(i.person || i.note || "–")}</b><span class="badge ${state[0]}">${state[1]}</span></div>
-      <div>${escapeHtml(i.app_name)} · Geräte: ${i.used}${i.max_devices ? ` von ${i.max_devices}` : ""} · erstellt ${date(i.created_at)}${i.expires_at ? ` · gültig bis ${date(i.expires_at)}` : ""}</div>
+      <div>${escapeHtml(i.app_name)} · erstellt ${date(i.created_at)}${i.expires_at ? ` · gültig bis ${date(i.expires_at)}` : ""}</div>
       <p>${copy} <form class="inline" method="post" action="/admin/invite/state"><input type="hidden" name="id" value="${i.id}"><input type="hidden" name="revoked" value="${i.revoked ? 0 : 1}">
       <button class="secondary" type="submit">${i.revoked ? "Wieder freigeben" : "Sperren"}</button></form>
       ${i.used ? "" : `<form class="inline" method="post" action="/admin/invite/delete" onsubmit="return confirm('Link löschen?')"><input type="hidden" name="id" value="${i.id}"><button class="secondary" type="submit">Löschen</button></form>`}</p>
@@ -314,14 +323,16 @@ async function invitesPage(url, env) {
           <p><button type="submit">Speichern</button></p></form>
       </details>
     </div>`;
-  }).join("") : `<p class="hint">Noch keine Einladungen.</p>`;
-  const now = Date.now();
-  const all = invites.results;
-  const usable = (i) => !i.revoked && !(i.expires_at && i.expires_at < now);
+  };
+  const active = invites.results.filter((i) => !i.revoked);
+  const blocked = invites.results.filter((i) => i.revoked);
   return page("Einladungen", `${stats([
-    ["Aktiv", all.filter(usable).length], ["Benutzt", all.filter((i) => i.used > 0).length],
-    ["Gesperrt", all.filter((i) => i.revoked).length], ["Abgelaufen", all.filter((i) => !i.revoked && i.expires_at && i.expires_at < now).length],
-  ])}${cards}<p><a class="button secondary" href="/admin">Zurück</a></p>`);
+    ["Noch nicht benutzt", active.filter((i) => !i.used && !(i.expires_at && i.expires_at < now)).length],
+    ["Anfrage offen", active.filter((i) => i.waiting).length], ["Gesperrt", blocked.length],
+  ])}<p class="hint">Hier stehen nur offene Links. Nach der Freigabe findest du den Link beim Gerät unter „Geräte“.</p>
+    ${active.map(card).join("") || `<p class="hint">Keine offenen Einladungen.</p>`}
+    ${blocked.length ? `<details><summary>Gesperrte Links (${blocked.length})</summary>${blocked.map(card).join("")}</details>` : ""}
+    <p><a class="button secondary" href="/admin">Zurück</a></p>`);
 }
 
 /** A row of numbers at the top of a page ("Offen 2 · Freigegeben 5 …"). */
@@ -329,67 +340,88 @@ function stats(entries) {
   return `<p class="stats">${entries.map(([label, value]) => `<span class="stat">${escapeHtml(label)} <b>${value ?? 0}</b></span>`).join("")}</p>`;
 }
 
-/** Registered devices with their state, edit and delete. */
+/** Approved devices per app (latest request of a device for an app decides). */
+const APPROVED_DEVICES = `FROM registrations r JOIN devices d ON d.udid = r.udid
+  WHERE r.status = 'approved' AND r.id = (SELECT o.id FROM registrations o WHERE o.udid = r.udid AND o.app_id = r.app_id ORDER BY o.created_at DESC LIMIT 1)`;
+
+/** Devices: the Apple quota and one button per app with its approved devices. */
 async function devicesPage(env) {
-  // A device can be registered for several apps; its state is per app (latest request for that app).
-  const [apps, rows] = await Promise.all([
+  const [apps, counts, quota] = await Promise.all([
     env.DB.prepare("SELECT id, name FROM apps ORDER BY name DESC").all(),
-    env.DB.prepare(
-      `SELECT d.rowid AS id, d.udid, d.name, d.product, d.apple_registered, r.id AS reg_id, r.app_id, r.status, r.device_type, r.created_at
-       FROM registrations r JOIN devices d ON d.udid = r.udid
-       WHERE r.id = (SELECT o.id FROM registrations o WHERE o.udid = r.udid AND o.app_id = r.app_id ORDER BY o.created_at DESC LIMIT 1)
-       ORDER BY r.created_at DESC`
-    ).all(),
+    env.DB.prepare(`SELECT r.app_id, COUNT(*) AS n ${APPROVED_DEVICES} GROUP BY r.app_id`).all(),
+    env.DB.prepare("SELECT family, used, updated_at FROM apple_quota").all(),
   ]);
-  const statusLabel = { pending: "wartet auf Freigabe", approved: "freigegeben", rejected: "abgelehnt" };
-  const card = (d) => `<div class="card"><div class="row"><b>${escapeHtml(d.name || "ohne Namen")}</b>
-      <span class="badge ${escapeHtml(d.status || "")}">${escapeHtml(statusLabel[d.status] || "–")}</span></div>
-      <div>${deviceLabel(d.device_type, d.product)} · seit ${date(d.created_at)}${d.apple_registered ? " · bei Apple registriert" : " · noch nicht bei Apple"}</div>
+  const count = Object.fromEntries(counts.results.map((c) => [c.app_id, c.n]));
+  const used = Object.fromEntries(quota.results.map((q) => [q.family, q.used]));
+  const updated = Math.max(0, ...quota.results.map((q) => q.updated_at));
+  const buttons = apps.results.map((a) =>
+    `<a class="button secondary counter" href="/admin/devices/${encodeURIComponent(a.id)}">${escapeHtml(a.name)}${count[a.id] ? `<span class="count">${count[a.id]}</span>` : ""}</a>`).join("");
+  return page("Geräte", `<p class="actions menu">${buttons}</p>
+    <h2>Apple-Kontingent</h2>${stats([
+      ["iPhone frei", 100 - (used.iphone ?? 0)], ["iPad frei", 100 - (used.ipad ?? 0)], ["Mac frei", 100 - (used.mac ?? 0)],
+    ])}<p class="hint">${updated ? `Stand ${date(updated)} (vom letzten Signier-Lauf). ` : "Die Zahlen kommen mit dem ersten Signier-Lauf. "}
+    Je 100 pro Gerätefamilie und Mitgliedsjahr; ein entferntes Gerät gibt seinen Platz erst beim Wechsel des Mitgliedsjahres frei.</p>
+    <p><a class="button secondary" href="/admin">Zurück</a></p>`);
+}
+
+/** The approved devices of one app: name, device, UDID, the personal link, installation state. */
+async function appDevicesPage(url, env, appId) {
+  const app = await env.DB.prepare("SELECT id, name FROM apps WHERE id = ?").bind(appId).first();
+  if (!app) return redirect("/admin/devices");
+  const [rows, latest] = await Promise.all([
+    env.DB.prepare(
+      `SELECT d.rowid AS id, d.udid, d.name, d.product, d.apple_registered, r.id AS reg_id, r.device_type, r.decided_at, r.created_at,
+              i.token_enc, i.last_install_at, i.last_install_build, i.revoked
+       ${APPROVED_DEVICES} AND r.app_id = ? ORDER BY d.name COLLATE NOCASE`.replace("FROM registrations r JOIN devices d ON d.udid = r.udid",
+        "FROM registrations r JOIN devices d ON d.udid = r.udid LEFT JOIN invites i ON i.id = r.invite_id")
+    ).bind(appId).all(),
+    env.DB.prepare("SELECT version, build FROM builds WHERE app_id = ? ORDER BY created_at DESC LIMIT 1").bind(appId).first(),
+  ]);
+  const cards = await Promise.all(rows.results.map(async (d) => {
+    const token = await decryptLink(env, d.token_enc);
+    const copy = token && !d.revoked
+      ? `<button type="button" data-link="${url.origin}/i/${token}" onclick="copyLink(this)">Link kopieren</button>`
+      : `<span class="hint">Kein kopierbarer Link – „Installationslink neu“ erstellt einen.</span>`;
+    const current = latest && d.last_install_build === latest.build;
+    const installed = d.last_install_at
+      ? `<span class="badge ${current ? "approved" : "pending"}">installiert ${date(d.last_install_at)} · Build ${escapeHtml(d.last_install_build)}${current ? "" : " – Update verfügbar"}</span>`
+      : `<span class="badge">noch nicht installiert</span>`;
+    return `<div class="card"><div class="row"><b>${escapeHtml(d.name || "ohne Namen")}</b>${installed}</div>
+      <div>${deviceLabel(d.device_type, d.product)} · freigegeben ${date(d.decided_at || d.created_at)}${d.apple_registered ? "" : " · noch nicht bei Apple"}</div>
+      <p>${copy}</p>
       <details><summary>UDID</summary><p class="link">${escapeHtml(d.udid)}</p></details>
-      ${d.status === "approved" ? `<form method="post" action="/admin/device/link" onsubmit="return confirm('Neuen Installationslink für dieses Gerät erstellen? Der bisherige Link funktioniert danach für dieses Gerät nicht mehr.')"><input type="hidden" name="reg" value="${d.reg_id}"><p><button type="submit" class="secondary">Installationslink erstellen</button></p></form>` : ""}
       <details><summary>Bearbeiten</summary>
-        <form method="post" action="/admin/device"><input type="hidden" name="id" value="${d.id}">
+        <form method="post" action="/admin/device"><input type="hidden" name="id" value="${d.id}"><input type="hidden" name="app" value="${escapeHtml(app.id)}">
           <label>Name</label><input name="name" required maxlength="60" value="${escapeHtml(d.name || "")}">
           <label>Gerät</label><select name="device">${Object.entries(DEVICE_TYPES).map(([key, label]) =>
             `<option value="${key}"${(d.device_type || (d.product?.toLowerCase().startsWith("ipad") ? "ipad" : "iphone")) === key ? " selected" : ""}>${label}</option>`).join("")}</select>
           <p><button type="submit">Speichern</button></p>
         </form>
+        <form method="post" action="/admin/device/link" onsubmit="return confirm('Neuen Installationslink erstellen? Der bisherige Link funktioniert danach für dieses Gerät nicht mehr.')"><input type="hidden" name="reg" value="${d.reg_id}"><p><button type="submit" class="secondary">Installationslink neu</button></p></form>
         ${d.apple_registered ? "" : `<form method="post" action="/admin/device/delete" onsubmit="return confirm('Gerät und alle seine Anfragen ganz löschen?')"><input type="hidden" name="id" value="${d.id}"><p><button class="secondary" type="submit">Löschen</button></p></form>`}
       </details></div>`;
-  const sections = apps.results.map((app) => {
-    const list = rows.results.filter((d) => d.app_id === app.id);
-    const count = (status) => list.filter((d) => d.status === status).length;
-    return `<h2>${escapeHtml(app.name)}</h2>${stats([
-      ["Registriert", list.length], ["Freigegeben", count("approved")], ["Warten auf Freigabe", count("pending")],
-      ["Abgelehnt", count("rejected")], ["Bei Apple registriert", list.filter((d) => d.apple_registered).length],
-    ])}${list.map(card).join("") || `<p class="hint">Noch keine Geräte für ${escapeHtml(app.name)}.</p>`}`;
-  }).join("");
-  // Apple quota: 100 devices per family and membership year, reported by the signing workflow.
-  const quota = await env.DB.prepare("SELECT family, used, updated_at FROM apple_quota").all();
-  const used = Object.fromEntries(quota.results.map((q) => [q.family, q.used]));
-  const updated = Math.max(0, ...quota.results.map((q) => q.updated_at));
-  const quotaHtml = `<h2>Apple-Kontingent</h2>${stats([
-    ["iPhone frei", 100 - (used.iphone ?? 0)], ["iPad frei", 100 - (used.ipad ?? 0)], ["Mac frei", 100 - (used.mac ?? 0)],
-  ])}<p class="hint">${updated ? `Stand ${date(updated)} (vom letzten Signier-Lauf). ` : "Noch kein Signier-Lauf – die Zahlen kommen mit dem ersten. "}
-  Je 100 pro Gerätefamilie und Mitgliedsjahr; ein entferntes Gerät gibt seinen Platz erst beim Wechsel des Mitgliedsjahres frei.</p>`;
-  return page("Geräte", `${quotaHtml}${sections}<p><a class="button secondary" href="/admin">Zurück</a></p>`);
+  }));
+  const installedCount = rows.results.filter((d) => d.last_install_at).length;
+  return page(`${app.name} – Geräte`, `${stats([
+      ["Freigegeben", rows.results.length], ["Installiert", installedCount], ["Noch nicht installiert", rows.results.length - installedCount],
+    ])}${latest ? `<p class="hint">Aktuelle Version: ${escapeHtml(latest.version)} (Build ${escapeHtml(latest.build)})</p>` : ""}
+    ${cards.join("") || `<p class="hint">Noch keine freigegebenen Geräte.</p>`}
+    <p><a class="button secondary" href="/admin/devices">Zurück</a></p>`);
 }
 
 async function dashboard(env) {
   await cleanupInvites(env);
-  const now = Date.now();
-  const [open, active, devices] = await Promise.all([
+  const [open, invites, devices] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) AS n FROM registrations WHERE status = 'pending'").first(),
-    // Links that can still be used: not blocked, not expired.
-    env.DB.prepare("SELECT COUNT(*) AS n FROM invites WHERE revoked = 0 AND (expires_at IS NULL OR expires_at > ?)").bind(now).first(),
-    env.DB.prepare("SELECT COUNT(*) AS n FROM devices").first(),
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM invites i WHERE i.revoked = 0 AND ${OPEN_INVITE}`).first(),
+    env.DB.prepare(`SELECT COUNT(DISTINCT r.udid) AS n ${APPROVED_DEVICES}`).first(),
   ]);
   const button = (href, label, count, cls = "secondary") =>
     `<a class="button ${cls} counter" href="${href}">${label}${count ? `<span class="count">${count}</span>` : ""}</a>`;
   return page("AppHub", `
     <p class="actions menu">${button("/admin/new", "Neuer Einladungslink", 0, "")}
       ${button("/admin/requests", "Anfragen", open?.n)}
-      ${button("/admin/invites", "Einladungen", active?.n)}
+      ${button("/admin/invites", "Einladungen", invites?.n)}
       ${button("/admin/devices", "Geräte", devices?.n)}</p>
     <form method="post" action="/admin/logout"><p><button class="secondary" type="submit">Abmelden</button></p></form>`);
 }

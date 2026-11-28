@@ -96,6 +96,9 @@ export async function installFile(request, env, parts) {
   if (file === "app.ipa") {
     const object = await env.FILES.get(row.r2_key);
     if (!object) return new Response("Nicht gefunden", { status: 404 });
+    // Shown with the device in the admin ("installiert … · Build …").
+    await env.DB.prepare("UPDATE invites SET last_install_at = ?, last_install_build = ? WHERE id = ?")
+      .bind(Date.now(), row.build, Number(inviteId)).run();
     return new Response(object.body, {
       headers: { "Content-Type": "application/octet-stream", "Content-Length": String(object.size), "Cache-Control": "no-store" },
     });
