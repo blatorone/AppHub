@@ -29,7 +29,17 @@ export function page(title, body, status = 200, headers = {}) {
   form.inline { display: inline; }
   .choices { display: flex; gap: 10px; } label.choice { flex: 1; margin: 0; padding: 12px; border: 1px solid #444; border-radius: 10px; background: #1c1c1c; font-weight: 600; }
   label.choice input { width: auto; }
-</style></head>
+</style>
+<script>
+  // Copy a link; where the browser refuses the clipboard, show it to select and copy by hand.
+  function copyLink(button) {
+    const link = button.dataset.link;
+    const fallback = () => window.prompt("Link zum Kopieren:", link);
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(link).then(() => { button.textContent = "Kopiert"; }, fallback);
+    } else fallback();
+  }
+</script></head>
 <body><main><h1>${escapeHtml(title)}</h1>${body}</main></body></html>`, {
     status,
     headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "same-origin", ...headers },
