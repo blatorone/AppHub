@@ -24,7 +24,7 @@ export default {
       const install = url.pathname.match(/^\/install\/(\d+)\/(\d+)\/(\d+)\/([0-9a-f]{64})\/(manifest\.plist|app\.ipa)$/);
       if (install && request.method === "GET") return await installFile(request, env, install.slice(1));
       if (url.pathname === "/udid/callback" && request.method === "POST") return await callback(request, env);
-      if (url.pathname === "/udid/done") return await done(env, url.searchParams.get("c"));
+      if (url.pathname === "/udid/done") return await done(env, url.searchParams.get("c"), url.searchParams.get("full") === "1");
       if (url.pathname.startsWith("/api/ci/")) return await handleCi(request, env);
       if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return await handleAdmin(request, env);
       if (url.pathname === "/") return page("AppHub", "<p>Private App-Verteilung.</p>");

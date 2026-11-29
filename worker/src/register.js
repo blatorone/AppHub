@@ -8,13 +8,14 @@
 // The UDID is personal data: stored only in D1, never logged and never shown in full.
 
 import { escapeHtml, page, sha256, REASONS } from "./html.js";
+import { deviceCookie } from "./device.js";
 
 export const DEVICE_TYPES = { iphone: "iPhone", ipad: "iPad" };
 
 const PROFILE_TTL_MS = 60 * 60 * 1000;
 
 /** The invite behind a token, or a page explaining why it cannot be used. */
-async function invite(env, token) {
+async function invite(env, token, checkLimit = false) {
   const row = token && await env.DB.prepare(
     `SELECT i.id, i.app_id, i.max_devices, i.expires_at, i.revoked, i.person, a.name AS app_name
      FROM invites i JOIN apps a ON a.id = i.app_id WHERE i.token_hash = ?`
@@ -22,7 +23,7 @@ async function invite(env, token) {
   if (!row || row.revoked || (row.expires_at && row.expires_at < Date.now())) {
     return { error: page("Link ungültig", "<p>Dieser Einladungslink ist ungültig, gesperrt oder abgelaufen. Bitte frage nach einem neuen Link.</p>", 403) };
   }
-  if (row.max_devices) {
+  if (checkLimit && row.max_devices) {
     const used = await env.DB.prepare("SELECT COUNT(DISTINCT udid) AS n FROM registrations WHERE invite_id = ?").bind(row.id).first();
     if ((used?.n ?? 0) >= row.max_devices) {
       return { error: page("Keine Geräte mehr frei", "<p>Mit diesem Link wurden schon alle erlaubten Geräte registriert. Bitte frage nach einem neuen Link.</p>", 403) };
@@ -137,30 +138,61 @@ export async function callback(request, env) {
   const product = value("PRODUCT") ?? null;
   const version = value("VERSION") ?? null;
   const now = Date.now();
+  // A device already approved for this app is recognised again (e.g. after Safari data was cleared):
+  // no new approval is needed. A new device counts against the devices the link allows.
+  const latest = await env.DB.prepare(
+    "SELECT status FROM registrations WHERE udid = ? AND app_id = ? ORDER BY created_at DESC LIMIT 1"
+  ).bind(udid, pending.app_id).first();
+  const known = latest?.status === "approved";
+  if (!known) {
+    const limit = await env.DB.prepare("SELECT max_devices FROM invites WHERE id = ?").bind(pending.invite_id).first();
+    if (limit?.max_devices) {
+      const used = await env.DB.prepare(
+        "SELECT COUNT(DISTINCT udid) AS n FROM registrations WHERE invite_id = ? AND udid != ?"
+      ).bind(pending.invite_id, udid).first();
+      if ((used?.n ?? 0) >= limit.max_devices) {
+        return new Response(null, { status: 301, headers: { Location: `${url.origin}/udid/done?c=${challenge}&full=1` } });
+      }
+    }
+  }
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO devices (udid, product, version, name, registered_at) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(udid) DO UPDATE SET product = excluded.product, version = excluded.version, name = excluded.name`
     ).bind(udid, product, version, pending.name, now),
     env.DB.prepare(
-      `INSERT INTO registrations (invite_id, app_id, udid, name, reason, reason_text, product, version, device_type, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(pending.invite_id, pending.app_id, udid, pending.name, pending.reason, pending.reason_text, product, version, pending.device_type, now),
+      `INSERT INTO registrations (invite_id, app_id, udid, name, reason, reason_text, product, version, device_type, status, decided_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(pending.invite_id, pending.app_id, udid, pending.name, pending.reason, pending.reason_text, product, version, pending.device_type,
+      known ? "approved" : "pending", known ? now : null, now),
     env.DB.prepare("UPDATE udid_requests SET udid = ? WHERE challenge = ?").bind(udid, challenge),
   ]);
   // iOS opens the redirect target in Safari.
   return new Response(null, { status: 301, headers: { Location: `${url.origin}/udid/done?c=${challenge}` } });
 }
 
-export async function done(env, challenge) {
+export async function done(env, challenge, full = false) {
+  if (full) {
+    return page("Keine Geräte mehr frei", "<p>Mit diesem Link wurden schon alle erlaubten Geräte registriert. Bitte frage nach einem neuen Link.</p>", 403);
+  }
   const row = challenge && await env.DB.prepare(
-    `SELECT r.name, d.product, a.name AS app_name FROM udid_requests r
+    `SELECT r.name, r.udid, d.product, a.name AS app_name, i.app_id,
+       (SELECT g.status FROM registrations g WHERE g.udid = r.udid AND g.app_id = i.app_id ORDER BY g.created_at DESC LIMIT 1) AS status
+     FROM udid_requests r
      JOIN devices d ON d.udid = r.udid JOIN invites i ON i.id = r.invite_id JOIN apps a ON a.id = i.app_id
      WHERE r.challenge = ?`
   ).bind(challenge).first();
   if (!row) return page("Nicht gefunden", "<p>Diese Registrierung ist nicht bekannt.</p>", 404);
+  // From now on this Safari knows the device: the link shows "Installieren" only here.
+  const headers = { "Set-Cookie": await deviceCookie(env, row.udid) };
+  if (row.status === "approved") {
+    return page("Gerät erkannt", `
+      <p>Danke, ${escapeHtml(row.name)}! Dieses Gerät${row.product ? ` (${escapeHtml(row.product)})` : ""} ist für
+      ${escapeHtml(row.app_name)} schon freigegeben.</p>
+      <p>Öffne jetzt wieder deinen Link – dort kannst du die App installieren.</p>`, 200, headers);
+  }
   return page("Anfrage gesendet", `
     <p>Danke, ${escapeHtml(row.name)}! Dein Gerät${row.product ? ` (${escapeHtml(row.product)})` : ""} wurde für
     ${escapeHtml(row.app_name)} gemeldet.</p>
-    <p>Der Betreiber prüft die Anfrage. Nach der Freigabe kannst du die App über deinen Link installieren.</p>`);
+    <p>Der Betreiber prüft die Anfrage. Nach der Freigabe kannst du die App über deinen Link installieren.</p>`, 200, headers);
 }

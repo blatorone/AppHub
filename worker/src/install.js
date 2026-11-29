@@ -10,6 +10,7 @@
 
 import { escapeHtml, page, sha256 } from "./html.js";
 import { DEVICE_TYPES } from "./register.js";
+import { deviceFromRequest, deviceId } from "./device.js";
 
 const INSTALL_URL_MS = 60 * 60 * 1000;
 
@@ -26,10 +27,15 @@ export async function approvedPage(request, env, token) {
   ).bind(await sha256(token)).first();
   if (!invite || invite.revoked) return null;
   const approved = await env.DB.prepare(
-    `SELECT r.name, r.device_type, r.product FROM registrations r WHERE r.invite_id = ? AND r.status = 'approved'
+    `SELECT r.name, r.device_type, r.product, r.udid FROM registrations r WHERE r.invite_id = ? AND r.status = 'approved'
      AND r.id = (SELECT o.id FROM registrations o WHERE o.udid = r.udid AND o.app_id = r.app_id ORDER BY o.created_at DESC LIMIT 1)`
   ).bind(invite.id).all();
   if (!approved.results.length) return null;
+  // Only on a device this browser knows (cookie from its registration) the app can be installed:
+  // an ad-hoc app does not install on other devices, and every device used appears under Geräte.
+  const me = await deviceFromRequest(request, env);
+  let mine = null;
+  if (me) for (const r of approved.results) if (await deviceId(r.udid) === me) mine = r;
   const build = await env.DB.prepare(
     "SELECT id, version, build, expires_at FROM builds WHERE app_id = ? ORDER BY created_at DESC LIMIT 1"
   ).bind(invite.app_id).first();
@@ -49,6 +55,19 @@ export async function approvedPage(request, env, token) {
       Eine vorhandene Version wird ersetzt, die Daten bleiben erhalten.</p>`;
   }
   const devices = approved.results.map((r) => `<li>${escapeHtml(r.name)} – ${escapeHtml(DEVICE_TYPES[r.device_type] || r.product || "Gerät")}</li>`).join("");
+  if (!mine) {
+    let waiting = false;
+    if (me) {
+      const pending = await env.DB.prepare("SELECT udid FROM registrations WHERE invite_id = ? AND status = 'pending'").bind(invite.id).all();
+      for (const r of pending.results) if (await deviceId(r.udid) === me) waiting = true;
+    }
+    const text = waiting
+      ? `<p>Die Anfrage für dieses Gerät wartet noch auf die Freigabe. Danach kannst du hier installieren.</p>`
+      : `<p>Dieses Gerät ist für ${escapeHtml(invite.app_name)} noch nicht registriert – oder Safari kennt es nicht mehr.</p>
+        <p><a class="button" href="/i/${encodeURIComponent(token)}/new">Dieses Gerät registrieren</a></p>
+        <p class="hint">Ist das Gerät schon freigegeben, wird es dabei sofort wiedererkannt – ohne neue Freigabe. Nur in Safari öffnen.</p>`;
+    return page(invite.app_name, `<p>${icon}</p>${text}<p>Freigegebene Geräte:</p><ul>${devices}</ul>`);
+  }
   const more = invite.expires_at && invite.expires_at < Date.now()
     ? "" : `<p class="hint"><a href="/i/${encodeURIComponent(token)}/new">Weiteres Gerät registrieren</a></p>`;
   return page(invite.app_name, `${action}<p>Freigegebene Geräte:</p><ul>${devices}</ul>${more}`);
