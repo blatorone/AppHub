@@ -36,6 +36,15 @@ export default {
         ).bind(latest[1]).first();
         return build ? json({ version: build.version, build: Number(build.build) }) : json({ error: "none" }, 404);
       }
+      // All apps with their newest build (the update overview of the admin app).
+      if (url.pathname === "/api/apps" && request.method === "GET") {
+        const rows = await env.DB.prepare(
+          `SELECT a.id, a.name, b.version, b.build, b.created_at FROM apps a
+           JOIN builds b ON b.id = (SELECT id FROM builds WHERE app_id = a.id ORDER BY created_at DESC LIMIT 1)
+           ORDER BY a.name`
+        ).all();
+        return json({ apps: rows.results.map((r) => ({ id: r.id, name: r.name, version: r.version, build: Number(r.build), date: r.created_at })) });
+      }
       // Install the newest version on this device without the personal link (update button in the apps).
       const update = url.pathname.match(/^\/u\/([a-z0-9-]+)$/);
       if (update && request.method === "GET") return await deviceInstallPage(request, env, update[1]);

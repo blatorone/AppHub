@@ -13,19 +13,34 @@ struct AppHubApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ZStack(alignment: .bottom) {
+            ZStack(alignment: .bottomTrailing) {
                 PortalView(model: portal)
                     .ignoresSafeArea(edges: .bottom)
-                if let update = updates.available {
-                    UpdateBanner(text: "AppHub \(update.version) (\(update.build)) ist da") {
-                        portal.open(path: "/admin/install/apphub")
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 24)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                // Always there: the update overview; a red dot when something new is available.
+                Button { updates.showing = true } label: {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 26, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 56, height: 56)
+                        .background(Circle().fill(LinearGradient(colors: UpdateCard.accent, startPoint: .topLeading, endPoint: .bottomTrailing)))
+                        .shadow(color: .black.opacity(0.35), radius: 10, y: 5)
+                        .overlay(alignment: .topTrailing) {
+                            if updates.hasUpdate {
+                                Circle().fill(.red).frame(width: 16, height: 16)
+                                    .overlay(Circle().stroke(.white, lineWidth: 2))
+                            }
+                        }
+                }
+                .padding(.trailing, 20)
+                .padding(.bottom, 28)
+                .accessibilityLabel("Updates")
+            }
+            .sheet(isPresented: $updates.showing) {
+                UpdatesView(model: updates) { id in
+                    updates.showing = false
+                    portal.open(path: "/admin/install/\(id)")
                 }
             }
-            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: updates.available != nil)
             .onReceive(NotificationCenter.default.publisher(for: .pushToken)) { _ in portal.sendPushToken() }
             .onReceive(NotificationCenter.default.publisher(for: .openRequests)) { _ in portal.open(path: "/admin/requests") }
         }
@@ -106,49 +121,134 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 }
 
-// MARK: - Update check
+// MARK: - Updates
 
 @MainActor
 final class UpdateChecker: ObservableObject {
-    struct Latest: Decodable, Equatable { let version: String; let build: Int }
-    @Published var available: Latest?
+    struct AppInfo: Decodable, Identifiable, Equatable {
+        let id: String
+        let name: String
+        let version: String
+        let build: Int
+        let date: Double?
+    }
 
-    /// Compares the newest build in AppHub with the installed one.
+    @Published var apps: [AppInfo] = []
+    @Published var showing = false
+    @Published var loading = false
+    @Published var failed = false
+
+    /// Version and build of this AppHub app.
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+    let installedBuild = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0
+
+    /// A newer AppHub than the installed one.
+    var hasUpdate: Bool { apps.first { $0.id == "apphub" }.map { $0.build > installedBuild } ?? false }
+
+    /// All apps with their newest version from AppHub.
     func check() async {
-        let installed = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0
-        guard let (data, response) = try? await URLSession.shared.data(from: apphubOrigin.appendingPathComponent("api/latest/apphub")),
+        loading = true
+        defer { loading = false }
+        struct Answer: Decodable { let apps: [AppInfo] }
+        guard let (data, response) = try? await URLSession.shared.data(from: apphubOrigin.appendingPathComponent("api/apps")),
               (response as? HTTPURLResponse)?.statusCode == 200,
-              let latest = try? JSONDecoder().decode(Latest.self, from: data) else { return }
-        available = latest.build > installed ? latest : nil
+              let answer = try? JSONDecoder().decode(Answer.self, from: data) else {
+            failed = true
+            return
+        }
+        failed = false
+        apps = answer.apps
     }
 }
 
-struct UpdateBanner: View {
-    let text: String
-    let install: () -> Void
+/// The update overview: every app with its newest version; AppHub also with the installed one.
+struct UpdatesView: View {
+    @ObservedObject var model: UpdateChecker
+    let install: (String) -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "arrow.down.circle.fill").font(.title2)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Update verfügbar").font(.subheadline.weight(.semibold))
-                Text(text).font(.caption).opacity(0.85)
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    if model.failed {
+                        Text("AppHub ist gerade nicht erreichbar.").foregroundStyle(.secondary)
+                    }
+                    ForEach(model.apps) { app in
+                        UpdateCard(app: app, model: model) { install(app.id) }
+                    }
+                    if model.apps.isEmpty && model.loading { ProgressView().padding(.top, 40) }
+                }
+                .padding(16)
             }
-            Spacer()
-            Button("Installieren", action: install)
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 14).padding(.vertical, 8)
-                .background(Capsule().fill(.white.opacity(0.22)))
+            .background(Color(red: 0.04, green: 0.05, blue: 0.07).ignoresSafeArea())
+            .navigationTitle("Updates")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button { Task { await model.check() } } label: { Image(systemName: "arrow.clockwise") }
+                        .disabled(model.loading)
+                }
+                ToolbarItem(placement: .navigationBarTrailing) { Button("Fertig") { model.showing = false } }
+            }
+            .task { await model.check() }
         }
-        .foregroundStyle(.white)
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(LinearGradient(colors: [Color(red: 0.23, green: 0.51, blue: 0.96), Color(red: 0.55, green: 0.36, blue: 0.96),
-                                              Color(red: 0.93, green: 0.28, blue: 0.60)],
-                                     startPoint: .leading, endPoint: .trailing))
-                .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
-        )
+        .preferredColorScheme(.dark)
+    }
+}
+
+struct UpdateCard: View {
+    static let accent = [Color(red: 0.23, green: 0.51, blue: 0.96), Color(red: 0.55, green: 0.36, blue: 0.96),
+                         Color(red: 0.93, green: 0.28, blue: 0.60)]
+    let app: UpdateChecker.AppInfo
+    @ObservedObject var model: UpdateChecker
+    let install: () -> Void
+
+    private var isSelf: Bool { app.id == "apphub" }
+    private var newer: Bool { isSelf && app.build > model.installedBuild }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 14) {
+                AsyncImage(url: apphubOrigin.appendingPathComponent("icons/\(app.id).png")) { image in
+                    image.resizable().scaledToFill()
+                } placeholder: {
+                    RoundedRectangle(cornerRadius: 14).fill(.white.opacity(0.08))
+                }
+                .frame(width: 56, height: 56)
+                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(app.name).font(.headline)
+                    Text("Neueste Version \(app.version) (\(app.build))").font(.subheadline).foregroundStyle(.secondary)
+                    if let date = app.date {
+                        Text("vom \(Date(timeIntervalSince1970: date / 1000).formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+            }
+            if isSelf {
+                Label(newer ? "Update verfügbar – installiert ist \(model.installedVersion) (\(model.installedBuild))"
+                            : "Aktuell – installiert ist \(model.installedVersion) (\(model.installedBuild))",
+                      systemImage: newer ? "sparkles" : "checkmark.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(newer ? Color(red: 0.98, green: 0.75, blue: 0.14) : Color(red: 0.29, green: 0.87, blue: 0.5))
+            }
+            Button(action: install) {
+                Text(newer ? "Update installieren" : (isSelf ? "Neu installieren" : "Installieren"))
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .foregroundStyle(.white)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(newer || !isSelf ? AnyShapeStyle(LinearGradient(colors: Self.accent, startPoint: .leading, endPoint: .trailing))
+                                                   : AnyShapeStyle(Color.white.opacity(0.1)))
+                    )
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(.white.opacity(0.06)))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(.white.opacity(0.08)))
     }
 }
 
