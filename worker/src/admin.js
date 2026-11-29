@@ -394,14 +394,17 @@ async function devicesPage(env) {
 async function appDevicesPage(url, env, appId) {
   const app = await env.DB.prepare("SELECT id, name FROM apps WHERE id = ?").bind(appId).first();
   if (!app) return redirect("/admin/devices");
-  const [rows, latest] = await Promise.all([
+  const [rows, latest, unmatched] = await Promise.all([
     env.DB.prepare(
       `SELECT d.rowid AS id, d.udid, d.name, d.product, d.apple_registered, r.id AS reg_id, r.device_type, r.decided_at, r.created_at,
-              i.token_enc, i.last_install_at, i.last_install_build, i.revoked
+              i.token_enc, i.last_install_at, i.last_install_build, i.revoked,
+              (SELECT MAX(c.accepted_at) FROM consents c WHERE c.udid = d.udid AND c.app_id = r.app_id) AS consent_at
        ${APPROVED_DEVICES} AND r.app_id = ? ORDER BY d.name COLLATE NOCASE`.replace("FROM registrations r JOIN devices d ON d.udid = r.udid",
         "FROM registrations r JOIN devices d ON d.udid = r.udid LEFT JOIN invites i ON i.id = r.invite_id")
     ).bind(appId).all(),
     env.DB.prepare("SELECT version, build FROM builds WHERE app_id = ? ORDER BY created_at DESC LIMIT 1").bind(appId).first(),
+    // Acceptances that could not be matched to one device (e.g. two devices of the same model).
+    env.DB.prepare("SELECT model, version, build, accepted_at FROM consents WHERE app_id = ? AND udid IS NULL ORDER BY accepted_at DESC").bind(appId).all(),
   ]);
   const cards = await Promise.all(rows.results.map(async (d) => {
     const token = await decryptLink(env, d.token_enc);
@@ -414,7 +417,11 @@ async function appDevicesPage(url, env, appId) {
         ? `<span class="badge approved" title="installiert ${date(d.last_install_at)}">aktuell · Build ${escapeHtml(d.last_install_build)}</span>`
         : `<span class="badge pending" title="installiert ${date(d.last_install_at)}">Build ${escapeHtml(d.last_install_build)} installiert · Update auf Build ${escapeHtml(latest?.build ?? "?")}</span>`)
       : `<span class="badge">noch nicht installiert</span>`;
+    const terms = d.consent_at
+      ? `<span class="badge approved">Nutzungsbedingungen bestätigt ${date(d.consent_at)}</span>`
+      : `<span class="badge pending">Nutzungsbedingungen noch nicht bestätigt</span>`;
     return `<div class="card"><div class="row"><b>${escapeHtml(d.name || "ohne Namen")}</b>${installed}</div>
+      <div class="row">${terms}</div>
       <div>${deviceLabel(d.device_type, d.product)} · freigegeben ${date(d.decided_at || d.created_at)}${d.apple_registered ? "" : " · noch nicht bei Apple"}</div>
       <p>${copy}</p>
       <details><summary>UDID</summary><p class="link">${escapeHtml(d.udid)}</p></details>
@@ -432,8 +439,12 @@ async function appDevicesPage(url, env, appId) {
   const installedCount = rows.results.filter((d) => d.last_install_at).length;
   return page(`${app.name} – Geräte`, `${stats([
       ["Freigegeben", rows.results.length], ["Installiert", installedCount], ["Noch nicht installiert", rows.results.length - installedCount],
+      ["Bedingungen bestätigt", rows.results.filter((d) => d.consent_at).length],
     ])}${latest ? `<p class="hint">Aktuelle Version: ${escapeHtml(latest.version)} (Build ${escapeHtml(latest.build)})</p>` : ""}
     ${cards.join("") || `<p class="hint">Noch keine freigegebenen Geräte.</p>`}
+    ${unmatched.results.length ? `<h2>Bestätigt, Gerät nicht eindeutig</h2>${unmatched.results.map((c) =>
+      `<div class="card"><div>${escapeHtml(c.model || "unbekanntes Gerät")} · Version ${escapeHtml(c.version || "?")} (Build ${escapeHtml(c.build || "?")})</div>
+      <div class="hint">bestätigt ${date(c.accepted_at)} – mehrere freigegebene Geräte haben dieses Modell</div></div>`).join("")}` : ""}
     <p><a class="button secondary" href="/admin/devices">Zurück</a></p>`);
 }
 

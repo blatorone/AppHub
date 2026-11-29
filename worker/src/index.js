@@ -7,6 +7,7 @@ import { handleAdmin } from "./admin.js";
 import { handleCi } from "./ci.js";
 import { approvedPage, deviceInstallPage, installFile } from "./install.js";
 import { decide } from "./push.js";
+import { receiveConsent } from "./consent.js";
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
@@ -50,6 +51,8 @@ export default {
       if (update && request.method === "GET") return await deviceInstallPage(request, env, update[1]);
       // The buttons of a notification in the admin app (also on the Apple Watch).
       if (url.pathname === "/api/push/decide" && request.method === "POST") return await decide(request, env);
+      // An app reports that the terms were accepted (shown in the admin area per device).
+      if (url.pathname === "/api/consent" && request.method === "POST") return await receiveConsent(request, env);
       if (url.pathname === "/udid/callback" && request.method === "POST") return await callback(request, env, ctx);
       if (url.pathname === "/udid/done") return await done(env, url.searchParams.get("c"), url.searchParams.get("full") === "1");
       if (url.pathname.startsWith("/api/ci/")) return await handleCi(request, env, ctx);
