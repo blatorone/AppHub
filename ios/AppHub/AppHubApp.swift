@@ -35,6 +35,11 @@ struct AppHubApp: App {
                 .padding(.bottom, 28)
                 .accessibilityLabel("Updates")
             }
+            .overlay {
+                if let left = portal.closingIn {
+                    InstallingOverlay(seconds: left) { portal.closingIn = nil }
+                }
+            }
             .sheet(isPresented: $updates.showing) {
                 UpdatesView(model: updates) { id in
                     updates.showing = false
@@ -47,6 +52,7 @@ struct AppHubApp: App {
         }
         .onChange(of: phase) { now in
             if now == .active {
+                portal.afterInstallQuestion()
                 UIApplication.shared.applicationIconBadgeNumber = 0
                 Task { await updates.check() }
             }
@@ -262,6 +268,29 @@ struct UpdateCard: View {
 final class PortalModel: NSObject, ObservableObject, WKNavigationDelegate {
     weak var view: WKWebView?
     private var tokenSent = false
+    /// An installation was handed to iOS: once its question is answered, AppHub steps aside.
+    @Published var installStarted = false
+    /// The countdown before AppHub goes to the home screen (nil: not shown).
+    @Published var closingIn: Int?
+
+    /// After iOS asked "Installieren?": AppHub goes to the home screen after a short countdown, so
+    /// iOS can replace it (an app that stays open is only replaced once it is closed).
+    func afterInstallQuestion() {
+        guard installStarted else { return }
+        installStarted = false
+        closingIn = 3
+        Task {
+            while let left = closingIn, left > 0 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard closingIn != nil else { return }
+                closingIn = left - 1
+            }
+            guard closingIn != nil else { return }
+            closingIn = nil
+            // To the home screen like the home button (the app is not ended; iOS replaces it).
+            UIApplication.shared.perform(#selector(NSXPCConnection.suspend))
+        }
+    }
 
     func open(path: String) {
         view?.load(URLRequest(url: apphubOrigin.appendingPathComponent(path)))
@@ -291,6 +320,7 @@ final class PortalModel: NSObject, ObservableObject, WKNavigationDelegate {
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if let url = navigationAction.request.url, url.scheme == "itms-services" {
             UIApplication.shared.open(url)
+            installStarted = true
             decisionHandler(.cancel)
             return
         }
@@ -331,5 +361,33 @@ struct PortalView: UIViewRepresentable {
             view?.reload()
             control.endRefreshing()
         }
+    }
+}
+
+/// "Update wird installiert": shown after the installation question, before AppHub steps aside.
+struct InstallingOverlay: View {
+    let seconds: Int
+    let cancel: () -> Void
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(.ultraThinMaterial).ignoresSafeArea()
+            VStack(spacing: 18) {
+                ZStack {
+                    Circle().stroke(.white.opacity(0.15), lineWidth: 6).frame(width: 92, height: 92)
+                    Text("\(seconds)").font(.system(size: 40, weight: .bold, design: .rounded))
+                }
+                Text("Update wird installiert").font(.title2.weight(.bold))
+                Text("AppHub schließt sich gleich, damit iOS die neue Version einsetzen kann. Danach findest du AppHub wie gewohnt auf dem Home-Bildschirm.")
+                    .font(.subheadline).multilineTextAlignment(.center).foregroundStyle(.secondary)
+                    .padding(.horizontal, 28)
+                Button("Abbrechen", action: cancel)
+                    .font(.body.weight(.semibold))
+                    .padding(.horizontal, 26).padding(.vertical, 11)
+                    .background(Capsule().fill(.white.opacity(0.14)))
+            }
+            .foregroundStyle(.white)
+        }
+        .preferredColorScheme(.dark)
     }
 }
