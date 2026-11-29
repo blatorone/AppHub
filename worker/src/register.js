@@ -9,6 +9,7 @@
 
 import { escapeHtml, page, sha256, REASONS } from "./html.js";
 import { deviceCookie } from "./device.js";
+import { sendPush } from "./push.js";
 
 export const DEVICE_TYPES = { iphone: "iPhone", ipad: "iPad" };
 
@@ -117,7 +118,7 @@ export async function profile(request, env, token) {
 }
 
 /** iOS posts a PKCS#7-signed plist; the plist itself is readable inside the signed data. */
-export async function callback(request, env) {
+export async function callback(request, env, ctx) {
   const url = new URL(request.url);
   const body = new TextDecoder("latin1").decode(await request.arrayBuffer());
   const start = body.indexOf("<?xml");
@@ -167,6 +168,11 @@ export async function callback(request, env) {
       known ? "approved" : "pending", known ? now : null, now),
     env.DB.prepare("UPDATE udid_requests SET udid = ? WHERE challenge = ?").bind(udid, challenge),
   ]);
+  // Every new request reaches the admin app at once (a recognised device needs no decision).
+  if (!known) {
+    const device = DEVICE_TYPES[pending.device_type] || product || "Gerät";
+    ctx?.waitUntil(sendPush(env, "Neue Anfrage", `${pending.name} – ${device} · ${REASONS[pending.reason] || pending.reason}`));
+  }
   // iOS opens the redirect target in Safari.
   return new Response(null, { status: 301, headers: { Location: `${url.origin}/udid/done?c=${challenge}` } });
 }

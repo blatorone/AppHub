@@ -5,6 +5,7 @@
 // passwords lock the client out for 15 minutes.
 
 import { date, decryptLink, encryptLink, escapeHtml, page, randomToken, sha256, REASONS } from "./html.js";
+import { installAddress, installNowPage } from "./install.js";
 
 const VALIDITY_DAYS = [1, 3, 7, 14, 30];
 
@@ -94,6 +95,14 @@ export async function handleAdmin(request, env) {
   if (url.pathname === "/admin/login" && request.method === "POST") return login(request, env);
   if (!(await loggedIn(request, env))) return loginPage();
 
+  // The admin app reports its device token for push notifications (JSON, from the logged-in page).
+  if (url.pathname === "/admin/push" && request.method === "POST") {
+    const { token } = await request.json().catch(() => ({}));
+    if (!/^[0-9a-f]{64,200}$/i.test(String(token || ""))) return new Response("Ungültig", { status: 400 });
+    await env.DB.prepare("INSERT INTO push_tokens (token, created_at) VALUES (?, ?) ON CONFLICT(token) DO NOTHING")
+      .bind(String(token).toLowerCase(), Date.now()).run();
+    return new Response("ok");
+  }
   if (request.method === "POST") {
     const form = await request.formData();
     switch (url.pathname) {
@@ -165,6 +174,14 @@ export async function handleAdmin(request, env) {
   if (url.pathname === "/admin/new") return newInvitePage(env);
   if (url.pathname === "/admin/requests") return requestsPage(env);
   if (url.pathname === "/admin/invites") return invitesPage(url, env);
+  // Installs the newest build of an app (the update button of the admin app).
+  const installApp = url.pathname.match(/^\/admin\/install\/([a-z0-9-]+)$/);
+  if (installApp) {
+    const app = await env.DB.prepare("SELECT name FROM apps WHERE id = ?").bind(installApp[1]).first();
+    const install = app && await installAddress(env, url.origin, 0, installApp[1]);
+    if (!install) return page("Nicht gefunden", "<p>Es gibt noch keine Version zum Installieren.</p>", 404);
+    return installNowPage(app.name, install.address, install.build);
+  }
   return new Response("Nicht gefunden", { status: 404 });
 }
 

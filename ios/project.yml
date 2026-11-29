@@ -6,7 +6,7 @@ options:
     iOS: "16.0"
 settings:
   base:
-    MARKETING_VERSION: "0.1.0"
+    MARKETING_VERSION: "0.2.0"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "5.0"
 targets:
@@ -15,6 +15,11 @@ targets:
     platform: iOS
     sources:
       - AppHub
+    # Push notifications for new requests (the App ID gets the capability in the Fastfile).
+    entitlements:
+      path: AppHub/AppHub.entitlements
+      properties:
+        aps-environment: production
     info:
       path: AppHub/Info.plist
       properties:

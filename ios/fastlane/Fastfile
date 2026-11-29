@@ -46,9 +46,21 @@ platform :ios do
     )
 
     # 1. App ID
-    unless Spaceship::ConnectAPI::BundleId.find(bundle)
+    bundle_id = Spaceship::ConnectAPI::BundleId.find(bundle)
+    unless bundle_id
       UI.message("App-ID #{bundle} wird angelegt")
-      Spaceship::ConnectAPI::BundleId.create(name: name, platform: "IOS", identifier: bundle)
+      bundle_id = Spaceship::ConnectAPI::BundleId.create(name: name, platform: "IOS", identifier: bundle)
+    end
+    # Push notifications (APPHUB_PUSH=1, the admin app): the App ID needs the capability, and the
+    # profile must be made again once so that it carries it.
+    renew_profile = false
+    if ENV["APPHUB_PUSH"] == "1"
+      push = Spaceship::ConnectAPI::BundleIdCapability::Type::PUSH_NOTIFICATIONS
+      unless bundle_id.get_capabilities.any? { |capability| capability.capability_type == push }
+        UI.message("Push-Mitteilungen werden für #{bundle} eingeschaltet")
+        bundle_id.create_capability(push)
+        renew_profile = true
+      end
     end
 
     # 2. Devices (names only as "AppHub <type> <number>", no personal names at Apple)
@@ -81,6 +93,7 @@ platform :ios do
       git_url: "https://github.com/blatorone/apple-signing.git",
       git_basic_authorization: Base64.strict_encode64("x-access-token:#{ENV.fetch('MATCH_GIT_TOKEN')}"),
       force_for_new_devices: true,
+      force: renew_profile,
       readonly: false
     )
     profile_name = "match AdHoc #{bundle}"

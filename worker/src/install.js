@@ -77,10 +77,17 @@ export async function installFile(request, env, parts) {
   const [inviteId, buildId, expires, signature, file] = parts;
   const path = `${inviteId}/${buildId}/${expires}`;
   if (Number(expires) < Date.now() || signature !== await sign(env, path)) return new Response("Abgelaufen", { status: 403 });
-  const row = await env.DB.prepare(
-    `SELECT b.r2_key, b.bundle_id, b.version, b.build, a.name AS app_name, i.revoked FROM builds b
-     JOIN apps a ON a.id = b.app_id JOIN invites i ON i.id = ? AND i.app_id = b.app_id WHERE b.id = ?`
-  ).bind(Number(inviteId), Number(buildId)).first();
+  // Invite 0: installed without a link (from the admin app or on a device recognised by its cookie);
+  // the signature shows that AppHub itself issued the address.
+  const row = Number(inviteId) === 0
+    ? await env.DB.prepare(
+      `SELECT b.r2_key, b.bundle_id, b.version, b.build, a.name AS app_name, 0 AS revoked FROM builds b
+       JOIN apps a ON a.id = b.app_id WHERE b.id = ?`
+    ).bind(Number(buildId)).first()
+    : await env.DB.prepare(
+      `SELECT b.r2_key, b.bundle_id, b.version, b.build, a.name AS app_name, i.revoked FROM builds b
+       JOIN apps a ON a.id = b.app_id JOIN invites i ON i.id = ? AND i.app_id = b.app_id WHERE b.id = ?`
+    ).bind(Number(inviteId), Number(buildId)).first();
   if (!row || row.revoked) return new Response("Nicht gefunden", { status: 404 });
   const url = new URL(request.url);
   if (file === "manifest.plist") {
@@ -116,11 +123,59 @@ export async function installFile(request, env, parts) {
     const object = await env.FILES.get(row.r2_key);
     if (!object) return new Response("Nicht gefunden", { status: 404 });
     // Shown with the device in the admin ("installiert … · Build …").
-    await env.DB.prepare("UPDATE invites SET last_install_at = ?, last_install_build = ? WHERE id = ?")
-      .bind(Date.now(), row.build, Number(inviteId)).run();
+    if (Number(inviteId) > 0) {
+      await env.DB.prepare("UPDATE invites SET last_install_at = ?, last_install_build = ? WHERE id = ?")
+        .bind(Date.now(), row.build, Number(inviteId)).run();
+    }
     return new Response(object.body, {
       headers: { "Content-Type": "application/octet-stream", "Content-Length": String(object.size), "Cache-Control": "no-store" },
     });
   }
   return new Response("Nicht gefunden", { status: 404 });
+}
+
+/** The itms-services address that installs the newest build of [appId] (null without a build). */
+export async function installAddress(env, origin, inviteId, appId) {
+  const build = await env.DB.prepare(
+    "SELECT id, version, build FROM builds WHERE app_id = ? ORDER BY created_at DESC LIMIT 1"
+  ).bind(appId).first();
+  if (!build) return null;
+  const expires = Date.now() + INSTALL_URL_MS;
+  const path = `${inviteId}/${build.id}/${expires}`;
+  const manifest = `${origin}/install/${path}/${await sign(env, path)}/manifest.plist`;
+  return { address: `itms-services://?action=download-manifest&url=${encodeURIComponent(manifest)}`, build };
+}
+
+/** A page that starts the installation right away (and offers the button in case it does not). */
+export function installNowPage(appName, address, build) {
+  const href = escapeHtml(address);
+  return page(`${appName} aktualisieren`, `
+    <p><a class="button" href="${href}">${escapeHtml(appName)} ${escapeHtml(build.version)} (${escapeHtml(build.build)}) installieren</a></p>
+    <p class="hint">iOS fragt gleich „Installieren?“. Die vorhandene App wird ersetzt, die Daten bleiben erhalten.</p>
+    <script>setTimeout(function () { location.href = ${JSON.stringify(address)}; }, 300);</script>`);
+}
+
+/**
+ * GET /u/<app>: the newest version for this device without the personal link – for the update
+ * button in the apps. Safari recognises the device by its cookie from the registration.
+ */
+export async function deviceInstallPage(request, env, appId) {
+  const app = await env.DB.prepare("SELECT name FROM apps WHERE id = ?").bind(appId).first();
+  if (!app) return page("Nicht gefunden", "<p>Diese App gibt es hier nicht.</p>", 404);
+  const me = await deviceFromRequest(request, env);
+  let registration = null;
+  if (me) {
+    const approved = await env.DB.prepare(
+      `SELECT r.udid, r.invite_id FROM registrations r WHERE r.app_id = ? AND r.status = 'approved'
+       AND r.id = (SELECT o.id FROM registrations o WHERE o.udid = r.udid AND o.app_id = r.app_id ORDER BY o.created_at DESC LIMIT 1)`
+    ).bind(appId).all();
+    for (const r of approved.results) if (await deviceId(r.udid) === me) registration = r;
+  }
+  if (!registration) {
+    return page(app.name, `<p>Safari kennt dieses Gerät noch nicht. Öffne einmal deinen persönlichen Link und registriere
+      das Gerät dort – ein schon freigegebenes Gerät wird sofort wiedererkannt. Danach klappt das Aktualisieren direkt aus der App.</p>`, 403);
+  }
+  const install = await installAddress(env, new URL(request.url).origin, registration.invite_id || 0, appId);
+  if (!install) return page(app.name, "<p>Es gibt noch keine Version zum Installieren.</p>", 404);
+  return installNowPage(app.name, install.address, install.build);
 }
