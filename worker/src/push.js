@@ -4,6 +4,8 @@
 // The admin app sends its device token after login (POST /admin/push). Ad-hoc builds use the
 // production APNs environment.
 
+import { sha256 } from "./html.js";
+
 const TOPIC = "com.blatorone.apphub";
 let cachedJwt = null;
 let cachedAt = 0;
@@ -33,12 +35,16 @@ export function pushConfigured(env) {
 }
 
 /** Sends [title]/[body] to every registered admin device; tokens Apple no longer knows are removed. */
-export async function sendPush(env, title, body) {
+export async function sendPush(env, title, body, registrationId = null) {
   if (!pushConfigured(env)) return;
   const tokens = await env.DB.prepare("SELECT token FROM push_tokens").all();
   if (!tokens.results.length) return;
   const jwt = await providerToken(env);
-  const payload = JSON.stringify({ aps: { alert: { title, body }, sound: "default", badge: 1 } });
+  // A request carries its id and the category with the buttons Freigeben/Ablehnen.
+  const payload = JSON.stringify({
+    aps: { alert: { title, body }, sound: "default", badge: 1, ...(registrationId ? { category: "REQUEST" } : {}) },
+    ...(registrationId ? { registration: registrationId } : {}),
+  });
   for (const { token } of tokens.results) {
     try {
       const response = await fetch(`https://api.push.apple.com/3/device/${token}`, {
@@ -59,4 +65,20 @@ export async function sendPush(env, title, body) {
       // The next request tries again.
     }
   }
+}
+
+/**
+ * POST /api/push/decide { token, key, id, status }: a button of a notification approves or rejects
+ * request [id]. Allowed with the key the admin app got for its device token.
+ */
+export async function decide(request, env) {
+  const { token, key, id, status } = await request.json().catch(() => ({}));
+  if (!token || !key || !Number.isInteger(Number(id)) || (status !== "approved" && status !== "rejected")) {
+    return new Response("Ungültig", { status: 400 });
+  }
+  const row = await env.DB.prepare("SELECT key_hash FROM push_tokens WHERE token = ?").bind(String(token).toLowerCase()).first();
+  if (!row?.key_hash || row.key_hash !== await sha256(`push:${key}`)) return new Response("Nicht erlaubt", { status: 403 });
+  const result = await env.DB.prepare("UPDATE registrations SET status = ?, decided_at = ? WHERE id = ? AND status = 'pending'")
+    .bind(status, Date.now(), Number(id)).run();
+  return new Response(result.meta?.changes ? "ok" : "schon entschieden");
 }

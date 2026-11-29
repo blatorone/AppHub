@@ -54,6 +54,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        // A new request has the buttons Freigeben and Ablehnen (also on the Apple Watch).
+        let approve = UNNotificationAction(identifier: "APPROVE", title: "Freigeben", options: [.authenticationRequired])
+        let reject = UNNotificationAction(identifier: "REJECT", title: "Ablehnen", options: [.authenticationRequired, .destructive])
+        UNUserNotificationCenter.current().setNotificationCategories([
+            UNNotificationCategory(identifier: "REQUEST", actions: [approve, reject], intentIdentifiers: [], options: [])
+        ])
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
             guard granted else { return }
             DispatchQueue.main.async { application.registerForRemoteNotifications() }
@@ -63,6 +69,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
         AppDelegate.token = deviceToken.map { String(format: "%02x", $0) }.joined()
+        UserDefaults.standard.set(AppDelegate.token, forKey: "pushToken")
         NotificationCenter.default.post(name: .pushToken, object: nil)
     }
 
@@ -72,11 +79,30 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         completionHandler([.banner, .sound])
     }
 
-    // Tapping a notification opens the requests.
+    // Freigeben/Ablehnen decide right away (also from the Apple Watch); tapping the notification
+    // itself opens the requests.
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        NotificationCenter.default.post(name: .openRequests, object: nil)
-        completionHandler()
+        let action = response.actionIdentifier
+        guard action == "APPROVE" || action == "REJECT" else {
+            NotificationCenter.default.post(name: .openRequests, object: nil)
+            completionHandler()
+            return
+        }
+        let id = response.notification.request.content.userInfo["registration"] as? Int
+        guard let id, let token = AppDelegate.token ?? UserDefaults.standard.string(forKey: "pushToken"),
+              let key = UserDefaults.standard.string(forKey: "pushKey") else {
+            NotificationCenter.default.post(name: .openRequests, object: nil)
+            completionHandler()
+            return
+        }
+        var request = URLRequest(url: apphubOrigin.appendingPathComponent("api/push/decide"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "token": token, "key": key, "id": id, "status": action == "APPROVE" ? "approved" : "rejected"
+        ])
+        URLSession.shared.dataTask(with: request) { _, _, _ in completionHandler() }.resume()
     }
 }
 
@@ -147,7 +173,12 @@ final class PortalModel: NSObject, ObservableObject, WKNavigationDelegate {
         return await response.text();
         """
         view.callAsyncJavaScript(script, arguments: ["token": token], in: nil, in: .page) { [weak self] result in
-            if case .success(let value) = result, (value as? String) == "ok" { self?.tokenSent = true }
+            // The answer carries the key for the buttons of the notifications.
+            guard case .success(let value) = result, let text = value as? String, let data = text.data(using: .utf8),
+                  let answer = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let key = answer["key"] as? String else { return }
+            UserDefaults.standard.set(key, forKey: "pushKey")
+            self?.tokenSent = true
         }
     }
 

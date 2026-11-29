@@ -99,9 +99,13 @@ export async function handleAdmin(request, env) {
   if (url.pathname === "/admin/push" && request.method === "POST") {
     const { token } = await request.json().catch(() => ({}));
     if (!/^[0-9a-f]{64,200}$/i.test(String(token || ""))) return new Response("Ungültig", { status: 400 });
-    await env.DB.prepare("INSERT INTO push_tokens (token, created_at) VALUES (?, ?) ON CONFLICT(token) DO NOTHING")
-      .bind(String(token).toLowerCase(), Date.now()).run();
-    return new Response("ok");
+    // A key for this device: with it the buttons of a notification (Freigeben/Ablehnen, also on the
+    // Apple Watch) may decide a request without the portal. Only its hash is stored.
+    const key = randomToken();
+    await env.DB.prepare(
+      "INSERT INTO push_tokens (token, created_at, key_hash) VALUES (?, ?, ?) ON CONFLICT(token) DO UPDATE SET key_hash = excluded.key_hash"
+    ).bind(String(token).toLowerCase(), Date.now(), await sha256(`push:${key}`)).run();
+    return new Response(JSON.stringify({ key }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
   }
   if (request.method === "POST") {
     const form = await request.formData();

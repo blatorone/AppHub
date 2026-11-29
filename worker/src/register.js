@@ -171,7 +171,10 @@ export async function callback(request, env, ctx) {
   // Every new request reaches the admin app at once (a recognised device needs no decision).
   if (!known) {
     const device = DEVICE_TYPES[pending.device_type] || product || "Gerät";
-    ctx?.waitUntil(sendPush(env, "Neue Anfrage", `${pending.name} – ${device} · ${REASONS[pending.reason] || pending.reason}`));
+    const created = await env.DB.prepare(
+      "SELECT id FROM registrations WHERE udid = ? AND app_id = ? ORDER BY created_at DESC LIMIT 1"
+    ).bind(udid, pending.app_id).first();
+    ctx?.waitUntil(sendPush(env, "Neue Anfrage", `${pending.name} – ${device} · ${REASONS[pending.reason] || pending.reason}`, created?.id ?? null));
   }
   // iOS opens the redirect target in Safari.
   return new Response(null, { status: 301, headers: { Location: `${url.origin}/udid/done?c=${challenge}` } });

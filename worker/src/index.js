@@ -6,6 +6,7 @@ import { callback, done, profile, registrationForm } from "./register.js";
 import { handleAdmin } from "./admin.js";
 import { handleCi } from "./ci.js";
 import { approvedPage, deviceInstallPage, installFile } from "./install.js";
+import { decide } from "./push.js";
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
@@ -38,6 +39,8 @@ export default {
       // Install the newest version on this device without the personal link (update button in the apps).
       const update = url.pathname.match(/^\/u\/([a-z0-9-]+)$/);
       if (update && request.method === "GET") return await deviceInstallPage(request, env, update[1]);
+      // The buttons of a notification in the admin app (also on the Apple Watch).
+      if (url.pathname === "/api/push/decide" && request.method === "POST") return await decide(request, env);
       if (url.pathname === "/udid/callback" && request.method === "POST") return await callback(request, env, ctx);
       if (url.pathname === "/udid/done") return await done(env, url.searchParams.get("c"), url.searchParams.get("full") === "1");
       if (url.pathname.startsWith("/api/ci/")) return await handleCi(request, env);
