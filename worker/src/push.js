@@ -35,7 +35,7 @@ export function pushConfigured(env) {
 }
 
 /** Sends [title]/[body] to every registered admin device; tokens Apple no longer knows are removed. */
-export async function sendPush(env, title, body, registrationId = null) {
+export async function sendPush(env, title, body, registrationId = null, extra = {}) {
   if (!pushConfigured(env)) return;
   const tokens = await env.DB.prepare("SELECT token FROM push_tokens").all();
   if (!tokens.results.length) return;
@@ -44,6 +44,7 @@ export async function sendPush(env, title, body, registrationId = null) {
   const payload = JSON.stringify({
     aps: { alert: { title, body }, sound: "default", badge: 1, ...(registrationId ? { category: "REQUEST" } : {}) },
     ...(registrationId ? { registration: registrationId } : {}),
+    ...extra,
   });
   for (const { token } of tokens.results) {
     try {

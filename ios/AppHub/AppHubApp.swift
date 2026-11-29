@@ -43,6 +43,7 @@ struct AppHubApp: App {
             }
             .onReceive(NotificationCenter.default.publisher(for: .pushToken)) { _ in portal.sendPushToken() }
             .onReceive(NotificationCenter.default.publisher(for: .openRequests)) { _ in portal.open(path: "/admin/requests") }
+            .onReceive(NotificationCenter.default.publisher(for: .openUpdates)) { _ in updates.showing = true }
         }
         .onChange(of: phase) { now in
             if now == .active {
@@ -56,6 +57,7 @@ struct AppHubApp: App {
 extension Notification.Name {
     static let pushToken = Notification.Name("AppHubPushToken")
     static let openRequests = Notification.Name("AppHubOpenRequests")
+    static let openUpdates = Notification.Name("AppHubOpenUpdates")
 }
 
 let apphubOrigin = URL(string: "https://apphub.streamwatchiptv.workers.dev")!
@@ -100,7 +102,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let action = response.actionIdentifier
         guard action == "APPROVE" || action == "REJECT" else {
-            NotificationCenter.default.post(name: .openRequests, object: nil)
+            // An update notification opens the update overview, a request the requests.
+            let update = response.notification.request.content.userInfo["update"] != nil
+            NotificationCenter.default.post(name: update ? .openUpdates : .openRequests, object: nil)
             completionHandler()
             return
         }

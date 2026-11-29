@@ -7,6 +7,8 @@
 //
 // Only the newest three builds per app are kept (files and rows).
 
+import { sendPush } from "./push.js";
+
 const KEEP_BUILDS = 3;
 
 function authorized(request, env) {
@@ -22,7 +24,7 @@ const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
 });
 
-export async function handleCi(request, env) {
+export async function handleCi(request, env, ctx) {
   if (!authorized(request, env)) return json({ error: "unauthorized" }, 401);
   const url = new URL(request.url);
 
@@ -77,6 +79,9 @@ export async function handleCi(request, env) {
       await env.FILES.delete(row.r2_key);
       await env.DB.prepare("DELETE FROM builds WHERE id = ?").bind(row.id).run();
     }
+    // Every new build reaches the admin app at once (tapping it opens the update overview).
+    const name = (await env.DB.prepare("SELECT name FROM apps WHERE id = ?").bind(app).first())?.name || app;
+    ctx?.waitUntil(sendPush(env, "Update verfügbar", `${name} ${version} (${build}) ist bereit zum Installieren.`, null, { update: app }));
     return json({ ok: true, key, size: stored?.size ?? null });
   }
 

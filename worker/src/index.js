@@ -52,7 +52,7 @@ export default {
       if (url.pathname === "/api/push/decide" && request.method === "POST") return await decide(request, env);
       if (url.pathname === "/udid/callback" && request.method === "POST") return await callback(request, env, ctx);
       if (url.pathname === "/udid/done") return await done(env, url.searchParams.get("c"), url.searchParams.get("full") === "1");
-      if (url.pathname.startsWith("/api/ci/")) return await handleCi(request, env);
+      if (url.pathname.startsWith("/api/ci/")) return await handleCi(request, env, ctx);
       if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return await handleAdmin(request, env);
       if (url.pathname === "/") return page("AppHub", "<p>Private App-Verteilung.</p>");
       return new Response("Nicht gefunden", { status: 404 });
