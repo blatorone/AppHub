@@ -6,6 +6,7 @@
 
 import { date, decryptLink, encryptLink, escapeHtml, page, randomToken, sha256, REASONS } from "./html.js";
 import { installAddress, installNowPage } from "./install.js";
+import { testPush } from "./push.js";
 
 const VALIDITY_DAYS = [1, 3, 7, 14, 30];
 
@@ -110,6 +111,10 @@ export async function handleAdmin(request, env) {
   if (request.method === "POST") {
     const form = await request.formData();
     switch (url.pathname) {
+      case "/admin/push/test": {
+        const result = await testPush(env);
+        return page("Push testen", `<p>${escapeHtml(result)}</p><p><a class="button secondary" href="/admin">Zurück</a></p>`);
+      }
       case "/admin/logout":
         return redirect("/admin", { "Set-Cookie": `${COOKIE}=; Path=/admin; Max-Age=0; HttpOnly; Secure; SameSite=Strict` });
       case "/admin/invite":
@@ -446,5 +451,6 @@ async function dashboard(env) {
       ${button("/admin/requests", "Anfragen", open?.n)}
       ${button("/admin/invites", "Einladungen", invites?.n)}
       ${button("/admin/devices", "Geräte", devices?.n)}</p>
+    <form method="post" action="/admin/push/test"><p><button class="secondary" type="submit">Push testen</button></p></form>
     <form method="post" action="/admin/logout"><p><button class="secondary" type="submit">Abmelden</button></p></form>`);
 }

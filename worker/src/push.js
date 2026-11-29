@@ -82,3 +82,31 @@ export async function decide(request, env) {
     .bind(status, Date.now(), Number(id)).run();
   return new Response(result.meta?.changes ? "ok" : "schon entschieden");
 }
+
+/**
+ * "Push testen" in the admin portal: whether Apple accepts the key, and a test message to every
+ * registered admin app. Returns a readable result.
+ */
+export async function testPush(env) {
+  if (!pushConfigured(env)) return "Die Push-Schlüssel (APNS_KEY_P8, APNS_KEY_ID, APPLE_TEAM_ID) fehlen im Server.";
+  let jwt;
+  try {
+    jwt = await providerToken(env);
+  } catch {
+    return "Der Schlüssel APNS_KEY_P8 lässt sich nicht lesen – bitte den kompletten Text der .p8-Datei eintragen.";
+  }
+  // A made-up device: Apple answers BadDeviceToken when the key is right, InvalidProviderToken when not.
+  const probe = await fetch(`https://api.push.apple.com/3/device/${"0".repeat(64)}`, {
+    method: "POST",
+    headers: { authorization: `bearer ${jwt}`, "apns-topic": TOPIC, "apns-push-type": "alert", "content-type": "application/json" },
+    body: JSON.stringify({ aps: { alert: "Test" } }),
+  });
+  const reason = (await probe.json().catch(() => ({}))).reason || `HTTP ${probe.status}`;
+  if (reason !== "BadDeviceToken") {
+    return `Apple nimmt den Schlüssel nicht an (${reason}). Prüfe Key-ID, Team-ID und ob es der APNs-Schlüssel ist.`;
+  }
+  const tokens = await env.DB.prepare("SELECT COUNT(*) AS n FROM push_tokens").first();
+  if (!tokens?.n) return "Der Schlüssel ist richtig. Es ist aber noch keine AppHub-App angemeldet: AppHub 0.2.1 öffnen, Mitteilungen erlauben und anmelden.";
+  await sendPush(env, "AppHub", "Test: Push-Mitteilungen funktionieren.");
+  return `Der Schlüssel ist richtig. Eine Test-Mitteilung ging an ${tokens.n} Gerät(e).`;
+}
